@@ -405,3 +405,54 @@ mod output_sink {
         assert!(!OutputSink::is_tty(&std::io::sink()));
     }
 }
+
+mod selection_copy {
+    use crate::state::{PagerState, Selection};
+
+    fn copy(text: &str, cols: usize, a: (usize, usize), b: (usize, usize)) -> String {
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = cols;
+        ps.screen.orig_text = text.to_string();
+        ps.reformat_display();
+        ps.selection_anchor = Some(Selection { absolute_row: a.0, col: a.1 });
+        ps.selection = Some(Selection { absolute_row: b.0, col: b.1 });
+        ps.extract_selection().unwrap()
+    }
+
+    #[test]
+    fn ignores_escape_codes() {
+        assert_eq!(copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 0), (0, 4)), "hello");
+        assert_eq!(copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 3), (0, 7)), "lo wo");
+    }
+
+    #[test]
+    fn dropped_break_space() {
+        assert_eq!(copy("aaaaaaaaa bbbbbbbbb\n", 10, (1, 0), (1, 2)), "bbb");
+    }
+
+    #[test]
+    fn wrapped_with_escapes() {
+        assert_eq!(copy("\x1b[33maaaaaaaaa bbbbbbbbb\x1b[0m\n", 10, (1, 0), (1, 2)), "bbb");
+    }
+
+    #[test]
+    fn with_line_numbers() {
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = 20;
+        ps.line_numbers = crate::LineNumbers::AlwaysOn;
+        ps.screen.orig_text = "aaaaaaaaa bbbbbbbbb ccccccccc\n".to_string();
+        ps.reformat_display();
+        let rows = ps.screen.formatted_lines.len();
+        assert!(rows > 1, "line should wrap: {:?}", ps.screen.formatted_lines);
+        ps.selection_anchor = Some(Selection { absolute_row: rows - 1, col: 0 });
+        ps.selection = Some(Selection { absolute_row: rows - 1, col: 2 });
+        assert_eq!(ps.extract_selection().unwrap(), "ccc");
+    }
+
+    #[test]
+    fn hard_broken_word_and_hyphen() {
+        // long word is split mid-word, hyphenated word is split after '-'; neither drops a char
+        assert_eq!(copy("aaaaaaaaaabbbbbbbbbb\n", 10, (1, 0), (1, 2)), "bbb");
+        assert_eq!(copy("aaaaaa-bbbbbbbbbb\n", 10, (1, 0), (1, 2)), "bbb");
+    }
+}

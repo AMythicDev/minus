@@ -491,10 +491,10 @@ impl PagerState {
         let start_line = self.lines_to_row_map.row_to_line(start.absolute_row)?;
         let end_line = self.lines_to_row_map.row_to_line(end.absolute_row)?;
 
-        let mut selected = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
+        let mut selected: Vec<String> = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
         for line_idx in start_line..=end_line {
             let line = *lines.get(line_idx)?;
-            let line_len = line.chars().count();
+            let line_len = visible_chars(line).count();
             let start_col = if line_idx == start_line {
                 self.selection_col_in_line(start, line_idx, line)
                     .min(line_len)
@@ -509,7 +509,12 @@ impl PagerState {
                 line_len
             };
 
-            selected.push(slice_chars(line, start_col, end_col).to_string());
+            selected.push(
+                visible_chars(line)
+                    .skip(start_col)
+                    .take(end_col.saturating_sub(start_col))
+                    .collect(),
+            );
         }
 
         Some(selected.join("\n"))
@@ -624,11 +629,18 @@ impl PagerState {
         let row_in_line = selection.absolute_row.saturating_sub(line_start_row);
         let cols_avail = self.wrapped_cols_available();
         let wrapped_rows = textwrap::wrap(line, cols_avail.max(1));
-        let preceding_chars = wrapped_rows
-            .iter()
-            .take(row_in_line)
-            .map(|row| row.chars().count())
-            .sum::<usize>();
+        let preceding_chars = match wrapped_rows.get(row_in_line) {
+            // Borrowed rows are slices of `line`; their offset skips dropped break whitespace.
+            Some(Cow::Borrowed(row)) => {
+                visible_chars(&line[..row.as_ptr() as usize - line.as_ptr() as usize]).count()
+            }
+            // shortcut: owned rows (inserted hyphens) can't be located, so sum visible lengths
+            _ => wrapped_rows
+                .iter()
+                .take(row_in_line)
+                .map(|row| visible_chars(row).count())
+                .sum(),
+        };
 
         preceding_chars.saturating_add(selection.col)
     }
@@ -676,17 +688,23 @@ impl PagerState {
     }
 }
 
-fn slice_chars(line: &str, start: usize, end: usize) -> &str {
-    let mut indices = line
-        .char_indices()
-        .map(|(idx, _)| idx)
-        .chain(std::iter::once(line.len()));
-    let start_byte = indices.nth(start).unwrap_or(line.len());
-    let end_byte = indices
-        .nth(end.saturating_sub(start + 1))
-        .unwrap_or(line.len());
-
-    &line[start_byte..end_byte]
+/// Iterate over the characters of `line` that are shown on screen, skipping `\x1b[...` escapes.
+fn visible_chars(line: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = line.chars().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let c = chars.next()?;
+            if c != '\x1b' || chars.peek() != Some(&'[') {
+                return Some(c);
+            }
+            chars.next();
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+        }
+    })
 }
 
 fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str> {

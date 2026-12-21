@@ -190,3 +190,37 @@ third line\n",
         assert_eq!(3, append_style.num_unterminated);
     }
 }
+
+mod sgr_wrap {
+    use crate::screen::format_line;
+    use crate::LineNumbers;
+
+    fn rows(line: &str, cols: usize) -> Vec<String> {
+        format_line(line, 1, 0, LineNumbers::Disabled, cols, true)
+            .map(|r| r.row.into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn style_carried_across_wrapped_rows() {
+        let r = rows("\x1b[33maaaaaaaaaabbbbbbbbbb\x1b[0m", 10);
+        assert_eq!(r, ["\x1b[33maaaaaaaaaa\x1b[0m", "\x1b[33mbbbbbbbbbb\x1b[0m"]);
+    }
+
+    #[test]
+    fn plain_rows_untouched() {
+        assert_eq!(rows("aaaaaaaaaabbbbbbbbbb", 10), ["aaaaaaaaaa", "bbbbbbbbbb"]);
+    }
+
+    #[test]
+    fn style_not_leaked_after_reset() {
+        let r = rows("\x1b[33maaaaaaaaaa\x1b[0mbbbbbbbbbb", 10);
+        assert_eq!(r, ["\x1b[33maaaaaaaaaa\x1b[0m", "bbbbbbbbbb"]);
+    }
+
+    #[test]
+    fn stacked_styles_carried() {
+        let r = rows("\x1b[1m\x1b[31maaaaaaaaaabbbbbbbbbb", 10);
+        assert_eq!(r[1], "\x1b[1m\x1b[31mbbbbbbbbbb\x1b[0m");
+    }
+}

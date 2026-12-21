@@ -551,6 +551,39 @@ where
     fr
 }
 
+/// Make every wrapped row self-contained for SGR styling: reopen the styles still active at
+/// the start of a row and reset at its end, so redrawing a single row keeps its colours.
+fn carry_sgr(rows: Vec<Cow<'_, str>>) -> Vec<Cow<'_, str>> {
+    let mut active = String::new();
+    rows.into_iter()
+        .map(|row| {
+            if active.is_empty() && !row.contains('\x1b') {
+                return row;
+            }
+            let mut out = active.clone();
+            out.push_str(&row);
+            let mut rest = &*row;
+            while let Some(start) = rest.find("\x1b[") {
+                let seq = &rest[start..];
+                let Some(end) = seq.find(|c: char| c.is_ascii_alphabetic()) else {
+                    break;
+                };
+                if seq.as_bytes()[end] == b'm' {
+                    match &seq[2..end] {
+                        "" | "0" => active.clear(),
+                        _ => active.push_str(&seq[..=end]),
+                    }
+                }
+                rest = &seq[end + 1..];
+            }
+            if !active.is_empty() {
+                out.push_str("\x1b[0m");
+            }
+            Cow::Owned(out)
+        })
+        .collect()
+}
+
 pub(crate) fn format_line(
     line: Line<'_>,
     len_line_number: usize,
@@ -584,7 +617,7 @@ pub(crate) fn format_line(
         } else {
             cols
         };
-        textwrap::wrap(line, cols_avail)
+        carry_sgr(textwrap::wrap(line, cols_avail))
     } else {
         vec![Cow::from(line)]
     }
