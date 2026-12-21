@@ -192,8 +192,8 @@ third line\n",
 }
 
 mod sgr_wrap {
-    use crate::screen::format_line;
     use crate::LineNumbers;
+    use crate::screen::format_line;
 
     fn rows(line: &str, cols: usize) -> Vec<String> {
         format_line(line, 1, 0, LineNumbers::Disabled, cols, true)
@@ -204,12 +204,18 @@ mod sgr_wrap {
     #[test]
     fn style_carried_across_wrapped_rows() {
         let r = rows("\x1b[33maaaaaaaaaabbbbbbbbbb\x1b[0m", 10);
-        assert_eq!(r, ["\x1b[33maaaaaaaaaa\x1b[0m", "\x1b[33mbbbbbbbbbb\x1b[0m"]);
+        assert_eq!(
+            r,
+            ["\x1b[33maaaaaaaaaa\x1b[0m", "\x1b[33mbbbbbbbbbb\x1b[0m"]
+        );
     }
 
     #[test]
     fn plain_rows_untouched() {
-        assert_eq!(rows("aaaaaaaaaabbbbbbbbbb", 10), ["aaaaaaaaaa", "bbbbbbbbbb"]);
+        assert_eq!(
+            rows("aaaaaaaaaabbbbbbbbbb", 10),
+            ["aaaaaaaaaa", "bbbbbbbbbb"]
+        );
     }
 
     #[test]

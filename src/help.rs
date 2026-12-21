@@ -150,6 +150,6 @@ mod tests {
         assert!(!table.contains(" x "));
 
         let empty_table = format_help_table_from_entries(Vec::<(&KeyEvent, &str)>::new());
-        assert!(empty_table.is_empty());
+        assert_eq!(empty_table, "");
     }
 }

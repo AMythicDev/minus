@@ -414,15 +414,27 @@ mod selection_copy {
         ps.cols = cols;
         ps.screen.orig_text = text.to_string();
         ps.reformat_display();
-        ps.selection_anchor = Some(Selection { absolute_row: a.0, col: a.1 });
-        ps.selection = Some(Selection { absolute_row: b.0, col: b.1 });
+        ps.selection_anchor = Some(Selection {
+            absolute_row: a.0,
+            col: a.1,
+        });
+        ps.selection = Some(Selection {
+            absolute_row: b.0,
+            col: b.1,
+        });
         ps.extract_selection().unwrap()
     }
 
     #[test]
     fn ignores_escape_codes() {
-        assert_eq!(copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 0), (0, 4)), "hello");
-        assert_eq!(copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 3), (0, 7)), "lo wo");
+        assert_eq!(
+            copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 0), (0, 4)),
+            "hello"
+        );
+        assert_eq!(
+            copy("\x1b[31mhello\x1b[0m world\n", 80, (0, 3), (0, 7)),
+            "lo wo"
+        );
     }
 
     #[test]
@@ -432,7 +444,10 @@ mod selection_copy {
 
     #[test]
     fn wrapped_with_escapes() {
-        assert_eq!(copy("\x1b[33maaaaaaaaa bbbbbbbbb\x1b[0m\n", 10, (1, 0), (1, 2)), "bbb");
+        assert_eq!(
+            copy("\x1b[33maaaaaaaaa bbbbbbbbb\x1b[0m\n", 10, (1, 0), (1, 2)),
+            "bbb"
+        );
     }
 
     #[test]
@@ -443,9 +458,19 @@ mod selection_copy {
         ps.screen.orig_text = "aaaaaaaaa bbbbbbbbb ccccccccc\n".to_string();
         ps.reformat_display();
         let rows = ps.screen.formatted_lines.len();
-        assert!(rows > 1, "line should wrap: {:?}", ps.screen.formatted_lines);
-        ps.selection_anchor = Some(Selection { absolute_row: rows - 1, col: 0 });
-        ps.selection = Some(Selection { absolute_row: rows - 1, col: 2 });
+        assert!(
+            rows > 1,
+            "line should wrap: {:?}",
+            ps.screen.formatted_lines
+        );
+        ps.selection_anchor = Some(Selection {
+            absolute_row: rows - 1,
+            col: 0,
+        });
+        ps.selection = Some(Selection {
+            absolute_row: rows - 1,
+            col: 2,
+        });
         assert_eq!(ps.extract_selection().unwrap(), "ccc");
     }
 
