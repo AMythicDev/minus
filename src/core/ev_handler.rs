@@ -93,30 +93,26 @@ pub fn handle_event(
                 return;
             }
 
-            let writable_rows = p.rows.saturating_sub(1);
-            if writable_rows == 0 {
-                return;
-            }
-
-            let row_count = p.screen.formatted_lines_count();
-            let max_upper_mark = row_count.saturating_sub(writable_rows);
+            let frozen = p.frozen_rows();
+            let content_rows = p.content_rows();
+            let max_upper_mark = p.max_upper_mark();
             let mut should_redraw = false;
             let mut selection_y = usize::from(y);
 
-            if y == 0 {
-                let next_upper_mark = p.upper_mark.saturating_sub(1);
+            if content_rows > 0 && selection_y == frozen {
+                let next_upper_mark = p.upper_mark.saturating_sub(1).max(frozen);
                 if next_upper_mark != p.upper_mark {
                     p.upper_mark = next_upper_mark;
                     should_redraw = true;
                 }
-                selection_y = 0;
-            } else if selection_y >= writable_rows {
+                selection_y = frozen;
+            } else if content_rows > 0 && selection_y >= frozen.saturating_add(content_rows) {
                 let next_upper_mark = p.upper_mark.saturating_add(1).min(max_upper_mark);
                 if next_upper_mark != p.upper_mark {
                     p.upper_mark = next_upper_mark;
                     should_redraw = true;
                 }
-                selection_y = writable_rows.saturating_sub(1);
+                selection_y = frozen.saturating_add(content_rows).saturating_sub(1);
             }
 
             #[allow(clippy::cast_possible_truncation)]
@@ -256,11 +252,9 @@ pub fn handle_event(
                 // Ensure there is enough text available after location corresponding to
                 // position_of_next_match so that we can display a pagefull of data. If not,
                 // reduce it so that a pagefull of text can be accommodated.
-                // NOTE: Add 1 to total number of lines to avoid off-by-one errors
-                while p.upper_mark.saturating_add(p.rows)
-                    > p.screen.formatted_lines_count().saturating_add(1)
-                {
-                    p.search_state.search_mark = p.search_state.search_mark.saturating_sub(1);
+                let max_upper = p.max_upper_mark();
+                while upper_mark > max_upper && p.search_state.search_mark > 0 {
+                    p.search_state.search_mark -= 1;
                     upper_mark = *p
                         .search_state
                         .search_idx
@@ -430,8 +424,7 @@ pub fn handle_io_command(
         }
         IoCommand::SetUpperMark(mut um) => {
             display::draw_for_change(out, p, &mut um)?;
-            let line_count = p.screen.formatted_lines_count();
-            if um >= line_count.saturating_sub(p.rows.saturating_sub(1)) && line_count > p.rows {
+            if p.is_at_eof(um) {
                 p.run_hooks(Hook::EofReached);
             }
             p.upper_mark = um;
@@ -774,6 +767,128 @@ mod tests {
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    fn update_selection_respects_frozen_header() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.screen.orig_text = (0..10).fold(String::new(), |mut text, i| {
+            let _ = writeln!(text, "line {i}");
+            text
+        });
+        ps.reformat_display();
+        ps.frozen_lines = 2;
+        ps.upper_mark = 3;
+        ps.selection_anchor = Some(Selection {
+            absolute_row: 3,
+            col: 0,
+        });
+        ps.selection = ps.selection_anchor;
+        let mut queue = CommandQueue::new_zero();
+        let send = |ps: &mut PagerState, queue: &mut CommandQueue, y| {
+            handle_event(
+                Command::UserInput(InputEvent::UpdateSelection { x: 0, y }),
+                ps,
+                queue,
+                &Arc::new(AtomicBool::new(false)),
+            );
+        };
+
+        // Moving inside the frozen header selects the header row without scrolling.
+        send(&mut ps, &mut queue, 0);
+        assert_eq!(ps.upper_mark, 3);
+        assert_eq!(
+            ps.selection,
+            Some(Selection {
+                absolute_row: 0,
+                col: 0,
+            })
+        );
+        assert_eq!(
+            queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+
+        send(&mut ps, &mut queue, 1);
+        assert_eq!(ps.upper_mark, 3);
+        assert_eq!(
+            ps.selection,
+            Some(Selection {
+                absolute_row: 1,
+                col: 0,
+            })
+        );
+        assert_eq!(
+            queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+
+        // The top content row scrolls up, clamped to the frozen header.
+        send(&mut ps, &mut queue, 2);
+        assert_eq!(ps.upper_mark, 2);
+        assert_eq!(
+            ps.selection,
+            Some(Selection {
+                absolute_row: 2,
+                col: 0,
+            })
+        );
+        assert_eq!(
+            queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+
+        // The bottom content edge scrolls down and selects the last visible row.
+        send(&mut ps, &mut queue, 4);
+        assert_eq!(ps.upper_mark, 3);
+        assert_eq!(
+            ps.selection,
+            Some(Selection {
+                absolute_row: 4,
+                col: 0,
+            })
+        );
+        assert_eq!(
+            queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn move_to_next_match_respects_frozen_layout() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.screen.orig_text = (0..10).fold(String::new(), |mut text, i| {
+            let _ = writeln!(text, "line {i}");
+            text
+        });
+        ps.reformat_display();
+        ps.frozen_lines = 2;
+        ps.upper_mark = 0;
+        ps.search_state.search_term = Some(regex::Regex::new("line.*").unwrap());
+        ps.search_state.search_idx = [4, 9].into_iter().collect();
+        let mut queue = CommandQueue::new_zero();
+
+        handle_event(
+            Command::UserInput(InputEvent::MoveToNextMatch(2)),
+            &mut ps,
+            &mut queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+
+        // Match 9 is beyond max_upper_mark 8 for the frozen layout, so the previous
+        // match at row 4 is selected instead.
+        assert_eq!(ps.search_state.search_mark, 0);
+        assert!(matches!(
+            queue.pop_front(),
+            Some(Command::UserInput(InputEvent::UpdateUpperMark(4)))
+        ));
+        assert_eq!(
+            queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawPrompt))
         );
     }
 

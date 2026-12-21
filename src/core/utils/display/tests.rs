@@ -497,6 +497,68 @@ fn frozen_lines_stay_at_top_while_scrolling() {
     assert_eq!(content_rows, 7);
 }
 
+#[test]
+fn frozen_header_is_capped_to_viewport() {
+    let mut pager = PagerState::new().unwrap();
+    pager.rows = 6;
+    pager.screen.orig_text = (0..20).fold(String::new(), |mut text, i| {
+        let _ = writeln!(text, "line {i:02}");
+        text
+    });
+    pager.reformat_display();
+    pager.frozen_lines = 100;
+    assert_eq!(pager.frozen_rows(), 5);
+    assert_eq!(pager.content_rows(), 0);
+
+    pager.upper_mark = 100;
+    let mut out = Vec::new();
+    write_from_pagerstate(&mut out, &mut pager).unwrap();
+    let rendered = String::from_utf8(out).expect("Should have written valid UTF-8");
+    let lines: Vec<_> = rendered.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0], "\rline 00");
+    assert_eq!(lines[4], "\rline 04");
+    assert_eq!(pager.upper_mark, 20);
+}
+
+#[test]
+fn frozen_wrapped_logical_lines_stay_together() {
+    let mut pager = PagerState::new().unwrap();
+    pager.rows = 8;
+    pager.cols = 5;
+    pager.screen.orig_text = "abcdefghij\nk\nl\nm\n".to_string();
+    pager.reformat_display();
+    pager.frozen_lines = 1;
+    assert_eq!(pager.frozen_rows(), 2);
+
+    let mut out = Vec::new();
+    write_from_pagerstate(&mut out, &mut pager).unwrap();
+    let rendered = String::from_utf8(out).expect("Should have written valid UTF-8");
+    assert_eq!(rendered, "\rabcde\n\rfghij\n\rk\n\rl\n\rm\n");
+}
+
+#[test]
+fn frozen_draw_for_change_skips_unchanged_upper_mark() {
+    let mut pager = PagerState::new().unwrap();
+    pager.screen.orig_text = (0..20).fold(String::new(), |mut text, i| {
+        let _ = writeln!(text, "line {i:02}");
+        text
+    });
+    pager.reformat_display();
+    pager.frozen_lines = 2;
+    pager.upper_mark = 2;
+
+    let mut out = Vec::new();
+    let mut mark = 2;
+    draw_for_change(&mut out, &mut pager, &mut mark).unwrap();
+    assert_eq!(out.len(), 0);
+
+    mark = 3;
+    draw_for_change(&mut out, &mut pager, &mut mark).unwrap();
+    assert_ne!(out.len(), 0);
+    assert_eq!(pager.upper_mark, 3);
+}
+
 #[cfg(test)]
 mod draw_for_change_tests {
     use super::{draw_for_change, write_prompt};

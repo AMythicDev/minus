@@ -102,6 +102,7 @@ pub(crate) struct HelpState {
     pub(crate) prompt: String,
     pub(crate) follow_output: bool,
     pub(crate) line_numbers: LineNumbers,
+    pub(crate) frozen_lines: usize,
 }
 #[allow(clippy::module_name_repetitions)]
 pub struct PagerState {
@@ -125,8 +126,12 @@ pub struct PagerState {
     ///
     /// When this is `> 0`, this amount of text will be truncated from the left side
     pub left_mark: usize,
-    /// Number of lines at the top of the buffer that stay fixed (sticky) while
-    /// the remaining content scrolls beneath them.
+    /// Number of logical lines at the top of the buffer that stay fixed (sticky)
+    /// while the remaining content scrolls beneath them.
+    ///
+    /// A wrapped logical line is frozen as a whole, so all of its display rows stay
+    /// in the header. The effective header is capped at `rows - 1` (the terminal
+    /// height excluding the prompt row).
     ///
     /// A value of `0` disables the sticky header and keeps the default behaviour.
     pub frozen_lines: usize,
@@ -417,6 +422,7 @@ impl PagerState {
             prompt: std::mem::take(&mut self.prompt),
             follow_output: self.follow_output,
             line_numbers: self.line_numbers,
+            frozen_lines: self.frozen_lines,
         };
 
         self.screen = Screen::default();
@@ -427,6 +433,7 @@ impl PagerState {
         self.left_mark = 0;
         self.follow_output = false;
         self.line_numbers = LineNumbers::Disabled;
+        self.frozen_lines = 0;
         self.prompt = "HELP -- Press q, Enter, or Alt-h to return to pager".to_string();
         self.message = None;
         self.help_state = Some(saved);
@@ -442,6 +449,7 @@ impl PagerState {
             self.prompt = saved.prompt;
             self.follow_output = saved.follow_output;
             self.line_numbers = saved.line_numbers;
+            self.frozen_lines = saved.frozen_lines;
             self.message = None;
             self.reformat_display();
         }
@@ -460,18 +468,64 @@ impl PagerState {
         }
     }
 
+    /// Number of display rows occupied by the frozen sticky header.
+    ///
+    /// Logical lines are mapped through [`LinesRowMap`] so wrapped frozen lines stay
+    /// together, then the result is capped to the terminal height minus the prompt.
+    pub(crate) fn frozen_rows(&self) -> usize {
+        if self.frozen_lines == 0 {
+            return 0;
+        }
+        let row_count = self.screen.formatted_lines_count();
+        let frozen = self
+            .lines_to_row_map
+            .get(self.frozen_lines)
+            .copied()
+            .unwrap_or(row_count);
+        frozen.min(row_count).min(self.rows.saturating_sub(1))
+    }
+
+    /// Number of display rows available to scrollable content.
+    pub(crate) fn content_rows(&self) -> usize {
+        self.rows
+            .saturating_sub(1)
+            .saturating_sub(self.frozen_rows())
+    }
+
+    /// Largest valid upper mark for the current viewport and frozen header.
+    pub(crate) fn max_upper_mark(&self) -> usize {
+        let row_count = self.screen.formatted_lines_count();
+        let frozen = self.frozen_rows();
+        frozen.saturating_add(
+            row_count
+                .saturating_sub(frozen)
+                .saturating_sub(self.content_rows()),
+        )
+    }
+
+    /// Whether `upper_mark` has reached the end of the scrollable content.
+    pub(crate) fn is_at_eof(&self, upper_mark: usize) -> bool {
+        let frozen = self.frozen_rows();
+        let max_upper = self.max_upper_mark();
+        max_upper > frozen && upper_mark >= max_upper
+    }
+
     pub(crate) fn selection_from_coordinates(&self, x: u16, y: u16) -> Option<Selection> {
         let writable_rows = self.rows.saturating_sub(1);
         let row_count = self.screen.formatted_lines_count();
+        let y = usize::from(y);
 
-        if row_count == 0 || usize::from(y) >= writable_rows {
+        if row_count == 0 || y >= writable_rows {
             return None;
         }
 
-        let absolute_row = self
-            .upper_mark
-            .saturating_add(usize::from(y))
-            .min(row_count - 1);
+        let frozen = self.frozen_rows();
+        let absolute_row = if y < frozen {
+            y
+        } else {
+            self.upper_mark.saturating_add(y - frozen)
+        }
+        .min(row_count - 1);
         let mut col = usize::from(x).saturating_sub(self.line_number_padding());
         if !self.screen.line_wrapping {
             col = col.saturating_add(self.left_mark);
@@ -762,6 +816,94 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
 mod tests {
     use super::{PagerState, Selection};
     use crate::LineNumbers;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn frozen_lines_use_logical_lines_and_clamp_to_viewport() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 10;
+        ps.cols = 5;
+        ps.screen.orig_text = (0..9).fold("abcdefghij\n".to_string(), |mut text, i| {
+            let _ = writeln!(text, "l{i}");
+            text
+        });
+        ps.reformat_display();
+        ps.frozen_lines = 1;
+
+        // The first logical line wraps into two display rows and stays whole.
+        assert_eq!(ps.frozen_rows(), 2);
+        assert_eq!(ps.content_rows(), 7);
+        assert_eq!(ps.max_upper_mark(), 4);
+
+        ps.upper_mark = 4;
+        // Rows inside the frozen header map to themselves.
+        assert_eq!(
+            ps.selection_from_coordinates(0, 1),
+            Some(Selection {
+                absolute_row: 1,
+                col: 0,
+            })
+        );
+        // Content rows are offset by the frozen header.
+        assert_eq!(
+            ps.selection_from_coordinates(0, 2),
+            Some(Selection {
+                absolute_row: 4,
+                col: 0,
+            })
+        );
+        assert_eq!(
+            ps.selection_from_coordinates(0, 8),
+            Some(Selection {
+                absolute_row: 10,
+                col: 0,
+            })
+        );
+        assert_eq!(ps.selection_from_coordinates(0, 9), None);
+
+        // The frozen header is capped to rows - 1 even when more lines are requested.
+        ps.rows = 5;
+        ps.frozen_lines = 100;
+        assert_eq!(ps.frozen_rows(), 4);
+        assert_eq!(ps.content_rows(), 0);
+    }
+
+    #[test]
+    fn show_help_saves_and_restores_frozen_lines() {
+        let mut ps = PagerState::new().unwrap();
+        ps.screen.orig_text = "a\nb\nc\nd\n".to_string();
+        ps.reformat_display();
+        ps.frozen_lines = 2;
+
+        ps.show_help();
+        assert_eq!(ps.frozen_lines, 0);
+        assert_eq!(ps.frozen_rows(), 0);
+
+        ps.exit_help();
+        assert_eq!(ps.frozen_lines, 2);
+        assert_eq!(ps.frozen_rows(), 2);
+    }
+
+    #[test]
+    fn eof_detection_accounts_for_frozen_rows() {
+        let mut ps = PagerState::new().unwrap();
+        ps.rows = 5;
+        ps.screen.orig_text = (0..8).fold(String::new(), |mut text, i| {
+            let _ = writeln!(text, "line {i}");
+            text
+        });
+        ps.reformat_display();
+        ps.frozen_lines = 2;
+
+        // content rows = 2, max upper mark = 2 + (8 - 2 - 2) = 6
+        assert!(!ps.is_at_eof(5));
+        assert!(ps.is_at_eof(6));
+
+        ps.frozen_lines = 0;
+        // content rows = 4, max upper mark = 8 - 4 = 4
+        assert!(!ps.is_at_eof(3));
+        assert!(ps.is_at_eof(4));
+    }
 
     #[test]
     #[allow(clippy::cast_possible_truncation)]

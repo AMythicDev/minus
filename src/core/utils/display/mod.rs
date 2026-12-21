@@ -37,12 +37,12 @@ pub fn draw_for_change(
     // With a sticky header the scroll region excludes the frozen lines, which
     // makes the partial scroll optimization below incorrect. Fall back to a full
     // redraw, which renders the frozen header followed by the scrolled content.
-    if ps.frozen_lines > 0 {
-        let frozen = ps.frozen_lines.min(line_count);
-        let writable_rows = ps.rows.saturating_sub(1).saturating_sub(frozen);
-        let scrollable = line_count.saturating_sub(frozen);
-        let max_upper = frozen.saturating_add(scrollable.saturating_sub(writable_rows));
-        *new_upper_mark = (*new_upper_mark).clamp(frozen, max_upper);
+    let frozen = ps.frozen_rows();
+    if frozen > 0 {
+        *new_upper_mark = (*new_upper_mark).clamp(frozen, ps.max_upper_mark());
+        if *new_upper_mark == ps.upper_mark {
+            return Ok(());
+        }
         ps.upper_mark = *new_upper_mark;
         return draw_full(out, ps);
     }
@@ -279,14 +279,13 @@ pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Resul
     let line_count = ps.screen.formatted_lines_count();
 
     // Number of rows frozen at the top of the screen (sticky header)
-    let frozen = ps.frozen_lines.min(line_count);
+    let frozen = ps.frozen_rows();
 
     // Reduce one row for prompt/messages and the frozen rows for the header
-    let writable_rows = ps.rows.saturating_sub(1).saturating_sub(frozen);
+    let writable_rows = ps.content_rows();
 
     // Clamp the upper mark into the scrollable content region
-    let scrollable = line_count.saturating_sub(frozen);
-    let max_upper = frozen.saturating_add(scrollable.saturating_sub(writable_rows));
+    let max_upper = ps.max_upper_mark();
     if ps.upper_mark < frozen {
         ps.upper_mark = frozen;
     }

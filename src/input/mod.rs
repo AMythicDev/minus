@@ -322,11 +322,11 @@ where
         }
     });
     map.add_described_key_events(&["u", "c-u"], "half-page up", |_, ps| {
-        let half_screen = ps.rows / 2;
+        let half_screen = ps.content_rows() / 2;
         InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(half_screen))
     });
     map.add_described_key_events(&["d", "c-d"], "half-page down", |_, ps| {
-        let half_screen = ps.rows / 2;
+        let half_screen = ps.content_rows() / 2;
         InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(half_screen))
     });
     map.add_described_key_events(&["g", "home"], "top", |_, _| InputEvent::UpdateUpperMark(0));
@@ -352,10 +352,10 @@ where
         InputEvent::UpdateUpperMark(row_to_go)
     });
     map.add_described_key_events(&["pageup"], "page up", |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(ps.rows - 1))
+        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(ps.content_rows()))
     });
     map.add_described_key_events(&["pagedown", "space"], "page down", |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.rows - 1))
+        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.content_rows()))
     });
     map.add_described_key_events(&["c-l"], "toggle line numbers", |_, ps| {
         InputEvent::UpdateLineNumber(!ps.line_numbers)
@@ -535,7 +535,7 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers,
                 ..
             }) if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::NONE => {
-                let half_screen = ps.rows / 2;
+                let half_screen = ps.content_rows() / 2;
                 Some(InputEvent::UpdateUpperMark(
                     ps.upper_mark.saturating_sub(half_screen),
                 ))
@@ -546,7 +546,7 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers,
                 ..
             }) if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::NONE => {
-                let half_screen = ps.rows / 2;
+                let half_screen = ps.content_rows() / 2;
                 Some(InputEvent::UpdateUpperMark(
                     ps.upper_mark.saturating_add(half_screen),
                 ))
@@ -602,14 +602,14 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers: KeyModifiers::NONE,
                 ..
             }) => Some(InputEvent::UpdateUpperMark(
-                ps.upper_mark.saturating_sub(ps.rows - 1),
+                ps.upper_mark.saturating_sub(ps.content_rows()),
             )),
             Event::Key(KeyEvent {
                 code: c,
                 modifiers: KeyModifiers::NONE,
                 ..
             }) if c == KeyCode::PageDown || c == KeyCode::Char(' ') => Some(
-                InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.rows - 1)),
+                InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.content_rows())),
             ),
 
             // Resize event from the terminal.
