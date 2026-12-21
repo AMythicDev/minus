@@ -19,7 +19,7 @@
 
 ## Motivation
 Traditional pagers like `more` or `less` weren't made for integrating into other applications. They were meant to
-be standalone binaries that are executed directly by users. However most applications don't adhere to this and 
+be standalone binaries that are executed directly by users. However most applications don't adhere to this and
 exploit these pagers' functionality by calling them as external programs and passing the data through the standard input.
 This method worked for Unix and other Unix-like OSs like Linux and MacOS because they already came with any of these
 pagers installed. But it wasn't this easy on Windows; it required shipping the pager binary along with the applications.
@@ -35,31 +35,31 @@ These could cause long delays before output to the terminal if the data comes fr
 downloaded from the internet.
 
 ## Features
-- Send data as well as configure the pager on the fly.  
+- Send data as well as configure the pager on the fly.
     This means that your data can be shown on the pager's screen as soon as it is loaded by your application. But not only that,
     you can also configure the minus while its running.
-- Supports separate modes for dynamic and static output display  
-    This separation of modes allows us to do some cool tricks in static mode. For example in static mode, if the terminal has 
-    enough rows to display all the data at once then minus won't even start the pager and write all the data to the screen and quit. 
+- Supports separate modes for dynamic and static output display
+    This separation of modes allows us to do some cool tricks in static mode. For example in static mode, if the terminal has
+    enough rows to display all the data at once then minus won't even start the pager and write all the data to the screen and quit.
     (Of course this behaviour can be avoided if you don't like it).
-    Similarly, in static mode if the output is piped using the `|` or sent to a file using the `>`/`>>`, minus would simply pass the 
+    Similarly, in static mode if the output is piped using the `|` or sent to a file using the `>`/`>>`, minus would simply pass the
     data as it is without starting the pager.
-- Highly configurable  
+- Highly configurable
     You can configure terminal key/mouse mappings, line numbers, bottom prompt line and more with a simple and clean API.
 - Good support for ANSI escape sequences
-- Both keyboard and mouse support  
+- Both keyboard and mouse support
     Key bindings highly inspired by Vim and other modern text editors
 - Clutter free line numbering
 - Text selection and clipboard support
 - Horizontal scrolling
-    Scroll not only up or down but also left and right.  
+    Scroll not only up or down but also left and right.
     **NOTE: ANSI escape codes are broken when scrolling horizontally which means as you scroll along the axis, you may see broken
     colors, emphasis etc. This is not a minus-specific problem but rather its how terminals behave and is inherently limited because of their design**
-- Follow output mode  
+- Follow output mode
     This feature ensures that you always see the last line as the data is being pushed onto the pager's buffer.
-- Frozen (sticky) lines  
-    Keep the first `n` lines, such as a table header, fixed at the top while the rest of the output scrolls beneath them via [`Pager::set_frozen_lines`].
-- Full [regex](https://docs.rs/regex) based searching.  
+- Frozen (sticky) lines
+    Keep the first `n` lines, such as a table header, fixed at the top while the rest of the output scrolls beneath them via [`Pager::set_frozen_lines`](https://docs.rs/minus/latest/minus/struct.Pager.html#method.set_frozen_lines).
+- Full [regex](https://docs.rs/regex) based searching.
 	Which also fully takes care of escape sequences. Also supports incremental searching of text as you type.
 - Tries to be very minimal on dependencies.
 - Is designed to be used with [`tokio`], [`async-std`] or native [`threads`] as you like.
@@ -128,7 +128,7 @@ And the help from these projects:-
 
 ## Get in touch
 
-We are open to discussion and thoughts om improving `minus`. Join us at 
+We are open to discussion and thoughts on improving `minus`. Join us at
 [Discord](https://discord.gg/FKEnDPE6Bv) or
 [Matrix](https://matrix.to/#/!hfVLHlAlRLnAMdKdjK:matrix.org?via=matrix.org).
 
