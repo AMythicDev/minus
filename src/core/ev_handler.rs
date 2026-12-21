@@ -413,7 +413,7 @@ pub fn handle_event(
 )]
 pub fn handle_io_command(
     internal_command: IoCommand,
-    mut out: &mut impl Write,
+    out: &mut impl Write,
     p: &mut PagerState,
     command_queue: &mut CommandQueue,
     #[cfg(feature = "search")] user_input_active: &Arc<(Mutex<bool>, Condvar)>,
@@ -426,7 +426,7 @@ pub fn handle_io_command(
             display::write_prompt(out, &p.displayed_prompt, p.rows.try_into().unwrap())?;
         }
         IoCommand::RedrawDisplay => {
-            display::draw_full(&mut out, p)?;
+            display::draw_full(&mut *out, p)?;
         }
         IoCommand::SetUpperMark(mut um) => {
             display::draw_for_change(out, p, &mut um)?;
@@ -457,7 +457,7 @@ pub fn handle_io_command(
             *active = false;
             drop(active);
             cvar.notify_one();
-            let search_result = search::fetch_input(&mut out, p)?;
+            let search_result = search::fetch_input(&mut *out, p)?;
             let mut active = lock.lock();
             *active = true;
             drop(active);
