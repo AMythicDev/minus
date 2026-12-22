@@ -1,18 +1,18 @@
 //! Provides functions for getting analysis of the text data inside minus.
 //!
 //! This module is still a work is progress and is subject to change.
-use crate::{
-    LineNumbers,
-    minus_core::{self, utils::LinesRowMap},
-    source::DataSource,
-};
+use crate::{LineNumbers, minus_core};
 #[cfg(feature = "search")]
 use regex::Regex;
 
 use std::{borrow::Cow, fmt};
 
 #[cfg(feature = "search")]
-use {crate::search, std::collections::BTreeSet};
+use crate::search;
+
+mod window;
+pub use window::WindowCache;
+pub(crate) use window::{RowLayout, ScanStats, format_row_range, scan_lines};
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS
@@ -104,12 +104,16 @@ impl fmt::Display for SearchFormattedRow<'_, '_> {
 /// behind the scenes
 #[derive(Clone, Debug)]
 pub struct Screen {
-    pub(crate) formatted_lines: Rows,
+    /// Formatted rows around the viewport. The text itself lives in the data source and the
+    /// rest of the rows are formatted when they are scrolled to.
+    pub(crate) window: WindowCache,
+    /// Formatted rows of the sticky header, cached apart so scrolling doesn't evict them
+    pub(crate) header: WindowCache,
+    /// Total number of display rows, from the last scan
+    pub(crate) row_count: usize,
     pub(crate) line_count: usize,
     pub(crate) max_line_length: usize,
-    /// Unterminated lines
-    /// Keeps track of the number of lines at the last of [`Self::formatted_lines`] which are not
-    /// terminated by a newline
+    /// Number of rows the last line occupies when it is not terminated by a newline, else 0
     pub(crate) unterminated: usize,
     /// Raw content of the source's last line as of the last formatting, when that line was
     /// unterminated. The diff check compares this against the source to detect appends that
@@ -126,7 +130,12 @@ impl Screen {
     /// terminal
     #[must_use]
     pub const fn formatted_lines_count(&self) -> usize {
-        self.formatted_lines.len()
+        self.row_count
+    }
+
+    /// The formatted row at display row `row`, if it is currently cached
+    pub(crate) fn row(&self, row: usize) -> Option<&str> {
+        self.window.row(row).or_else(|| self.header.row(row))
     }
 
     /// Get the number of [`Lines`](std::str::Lines) in the text.
@@ -146,7 +155,9 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             line_wrapping: true,
-            formatted_lines: Vec::with_capacity(1024),
+            window: WindowCache::default(),
+            header: WindowCache::default(),
+            row_count: 0,
             line_count: 0,
             max_line_length: 0,
             unterminated: 0,
@@ -199,253 +210,6 @@ impl Default for Screen {
 // parts that are required without having to redraw everything
 //
 // [`PagerState::lines`]: crate::state::PagerState::lines
-
-pub(crate) trait AppendableBuffer {
-    fn push_fmt<D>(&mut self, row: D)
-    where
-        D: fmt::Display;
-}
-
-impl AppendableBuffer for Rows {
-    fn push_fmt<D>(&mut self, row: D)
-    where
-        D: fmt::Display,
-    {
-        self.push(row.to_string());
-    }
-}
-
-impl AppendableBuffer for &mut Rows {
-    fn push_fmt<D>(&mut self, row: D)
-    where
-        D: fmt::Display,
-    {
-        self.push(row.to_string());
-    }
-}
-
-pub(crate) struct ReusableRows<'a> {
-    rows: &'a mut Rows,
-    used: usize,
-}
-
-impl<'a> ReusableRows<'a> {
-    pub(crate) const fn new(rows: &'a mut Rows) -> Self {
-        Self { rows, used: 0 }
-    }
-
-    pub(crate) fn finish(self) {
-        self.rows.truncate(self.used);
-    }
-}
-
-impl AppendableBuffer for &mut ReusableRows<'_> {
-    fn push_fmt<D>(&mut self, row: D)
-    where
-        D: fmt::Display,
-    {
-        if self.used == self.rows.len() {
-            self.rows.push(String::new());
-        }
-
-        let slot = &mut self.rows[self.used];
-        slot.clear();
-        fmt::write(slot, format_args!("{row}")).unwrap();
-        self.used += 1;
-    }
-}
-
-pub(crate) struct FormatOpts<'a, B>
-where
-    B: AppendableBuffer,
-{
-    /// Buffer to insert the text into
-    pub buffer: B,
-    /// The full text to format, exactly as the source holds it
-    pub text: TextBlock<'a>,
-    /// Status of line numbers
-    pub line_numbers: LineNumbers,
-    /// The number of lines already formatted before `text`. For a full reformat this is 0.
-    pub lines_count: usize,
-    /// This is equal to the number of lines in [`Screen::formatted_lines`]. This is used to
-    /// calculate the search index of the rows of the line.
-    pub formatted_lines_count: usize,
-    /// Actual number of columns available for displaying
-    pub cols: usize,
-    /// Search term if a search is active
-    #[cfg(feature = "search")]
-    pub search_term: Option<&'a regex::Regex>,
-
-    /// Value of [`Screen::line_wrapping`]
-    pub line_wrapping: bool,
-}
-
-/// Contains the formatted rows along with some basic information about the text formatted
-///
-/// The basic information includes things like the number of lines formatted or the length of
-/// longest line encountered. These are tracked as each line is being formatted hence we refer to
-/// them as **tracking variables**.
-#[derive(Debug)]
-pub(crate) struct FormatResult {
-    // **Tracking variables**
-    //
-    /// Number of rows that have been formatted from `text`.
-    pub rows_formatted: usize,
-    /// Number of rows that are unterminated
-    pub num_unterminated: usize,
-    /// If search is active, this contains the indices where search matches in the incoming text have been found
-    #[cfg(feature = "search")]
-    pub append_search_idx: BTreeSet<usize>,
-    /// Map of where first row of each line is placed inside in [`Screen::formatted_lines`]
-    pub lines_to_row_map: LinesRowMap,
-    /// The length of longest line encountered in the formatted text block
-    pub max_line_length: usize,
-}
-
-/// Makes the text that will be displayed.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn format_text_block<B>(mut opts: FormatOpts<'_, B>) -> FormatResult
-where
-    B: AppendableBuffer,
-{
-    // Formatting a text block not only requires us to format each line according to the terminal
-    // configuration and the main applications's preference but also gather some basic information
-    // about the text that we formatted. The basic information that we gather is supplied along
-    // with the formatted lines in the FormatResult's tracking variables.
-    //
-    // This is a high level overview of how the text formatting works.
-    //
-    // For a text block, we hae a couple of things to care about:-
-    // * Each line is formatted using the using the `formatted_line()` function.
-    //   After a line has been formatted using the `formatted_line()` function, calling `.len()` on
-    //   the returned vector will give the number of rows that it would span on the terminal.
-    //   For less confusion, we call this *row span of that line*.
-    // * Formatting of the lines between the first line and last line ie. *middle lines*, is actually
-    //   rather simple: we simply format them
-    // * The last is also similar to the middle lines except for one exception:-
-    //
-    //      If it isn't terminated by a \n then we need to find how many rows it
-    //      will span in the terminal and set it to the `unterminated` count.
-    //
-    //   More on this is described in the unterminated section.
-    //
-    // * We also have more things to take care like `append_search_idx` but most of these
-    //   either documented in their respective section or self-understanable so not discussed here.
-    //
-    // Now the good stuff...
-    // * We split the entire text block into two parts: rest_lines and last_line.
-    // * Next we format the rest_lines, and all update the tracking variables.
-    // * Next we format the last line and keep it separate to calculate unterminated.
-    // * If there's exactly one line to format, it will automatically behave as last_line and there
-    //   will be no rest_lines.
-    // * After all the formatting is done, we return the format results.
-
-    // Merging appends into the last line is the source's job, so the text arrives already
-    // merged and this function only formats it.
-    let to_format = opts.text.to_string();
-
-    let lines = to_format
-        .lines()
-        .enumerate()
-        .collect::<Vec<(usize, &str)>>();
-
-    let to_format_size = lines.len();
-
-    let mut fr = FormatResult {
-        rows_formatted: 0,
-        num_unterminated: 0,
-        #[cfg(feature = "search")]
-        append_search_idx: BTreeSet::new(),
-        lines_to_row_map: LinesRowMap::new(),
-        max_line_length: 0,
-    };
-
-    let line_number_digits = minus_core::utils::digits(opts.lines_count + to_format_size);
-
-    // Return if we have nothing to format
-    if lines.is_empty() {
-        return fr;
-    }
-
-    // Number of rows that have been formatted so far
-    // Whenever a line is formatted, this will be incremented to te number of rows that the formatted line has occupied
-    let mut formatted_row_count = opts.formatted_lines_count;
-
-    let (last_idx, last_line_text) = lines.last().copied().unwrap();
-    for (idx, line) in lines.iter().take(lines.len().saturating_sub(1)) {
-        fr.lines_to_row_map.insert(formatted_row_count);
-        fr.max_line_length = fr.max_line_length.max(line.len());
-
-        let rows = format_line(
-            line,
-            line_number_digits,
-            opts.lines_count + idx,
-            opts.line_numbers,
-            opts.cols,
-            opts.line_wrapping,
-        );
-
-        #[cfg(feature = "search")]
-        let rows = format_search_rows(rows, opts.search_term);
-
-        #[cfg(feature = "search")]
-        {
-            formatted_row_count += collect_rows(
-                &mut opts.buffer,
-                rows,
-                formatted_row_count,
-                &mut fr.append_search_idx,
-            );
-        }
-
-        #[cfg(not(feature = "search"))]
-        {
-            formatted_row_count += collect_rows(&mut opts.buffer, rows);
-        }
-    }
-
-    let last_line = format_line(
-        last_line_text,
-        line_number_digits,
-        opts.lines_count + last_idx,
-        opts.line_numbers,
-        opts.cols,
-        opts.line_wrapping,
-    );
-    #[cfg(feature = "search")]
-    let last_line = format_search_rows(last_line, opts.search_term);
-
-    let last_line_rows = last_line.size_hint().1.unwrap();
-
-    fr.lines_to_row_map.insert(formatted_row_count);
-    fr.max_line_length = fr.max_line_length.max(last_line_text.len());
-
-    #[cfg(feature = "search")]
-    {
-        formatted_row_count += collect_rows(
-            &mut opts.buffer,
-            last_line,
-            formatted_row_count,
-            &mut fr.append_search_idx,
-        );
-    }
-
-    #[cfg(not(feature = "search"))]
-    {
-        formatted_row_count += collect_rows(&mut opts.buffer, last_line);
-    }
-
-    // Calculate number of rows which are part of last line and are left unterminated  due to absence of \n
-    fr.num_unterminated = if opts.text.ends_with('\n') {
-        // If the last line ends with \n, then the line is complete so nothing is left as unterminated
-        0
-    } else {
-        last_line_rows
-    };
-    fr.rows_formatted = formatted_row_count - opts.formatted_lines_count;
-
-    fr
-}
 
 /// Wrap `line` into display rows. The single place where wrapping happens, so the formatter and
 /// [`wrapped_row_start_chars`] can't disagree.
@@ -594,85 +358,6 @@ pub(crate) fn format_search_rows<'a: 'b, 'b>(
             is_match,
         )
     })
-}
-
-#[cfg(feature = "search")]
-fn collect_rows<B, I, D>(
-    buffer: &mut B,
-    rows: I,
-    formatted_idx: usize,
-    search_idx: &mut BTreeSet<usize>,
-) -> usize
-where
-    B: AppendableBuffer,
-    I: IntoIterator<Item = (D, bool)>,
-    D: fmt::Display,
-{
-    let mut row_count = 0;
-    for (wrap_idx, (row, is_match)) in rows.into_iter().enumerate() {
-        if is_match {
-            search_idx.insert(formatted_idx + wrap_idx);
-        }
-        buffer.push_fmt(row);
-        row_count = wrap_idx + 1;
-    }
-    row_count
-}
-
-#[cfg(not(feature = "search"))]
-fn collect_rows<B, I, D>(buffer: &mut B, rows: I) -> usize
-where
-    B: AppendableBuffer,
-    I: IntoIterator<Item = D>,
-    D: fmt::Display,
-{
-    let mut row_count = 0;
-    for row in rows {
-        buffer.push_fmt(row);
-        row_count += 1;
-    }
-    row_count
-}
-
-/// Formats every line of `source` into `buffer`
-pub(crate) fn format_lines_into(
-    buffer: &mut Rows,
-    source: &dyn DataSource,
-    line_numbers: LineNumbers,
-    cols: usize,
-    line_wrapping: bool,
-    #[cfg(feature = "search")] search_term: Option<&regex::Regex>,
-) -> FormatResult {
-    // Rebuild the text the source holds: every line except the last is followed by a newline,
-    // while the last one's terminator follows [`DataSource::last_line_terminated`]. Feeding the
-    // result to [`format_text_block`] keeps its unterminated tracking intact. The source itself
-    // owns merging appends into the last line, so no attachment logic is needed here.
-    let count = source.line_count();
-    let mut text = String::new();
-    for idx in 0..count {
-        if let Some(line) = source.line(idx) {
-            text.push_str(&line);
-        }
-        if idx + 1 < count || source.last_line_terminated() {
-            text.push('\n');
-        }
-    }
-
-    let mut reusable_rows = ReusableRows::new(buffer);
-    let format_opts = FormatOpts {
-        buffer: &mut reusable_rows,
-        text: &text,
-        line_numbers,
-        formatted_lines_count: 0,
-        lines_count: 0,
-        cols,
-        #[cfg(feature = "search")]
-        search_term,
-        line_wrapping,
-    };
-    let fr = format_text_block(format_opts);
-    reusable_rows.finish();
-    fr
 }
 
 #[cfg(test)]

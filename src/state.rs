@@ -16,7 +16,7 @@ use crate::{
             display::{self},
         },
     },
-    screen::{self, Screen},
+    screen::{self, RowLayout, ScanStats, Screen, format_row_range, scan_lines},
     source::{DataSource, InMemorySource},
     viewport::Viewport,
 };
@@ -298,38 +298,183 @@ impl PagerState {
         Ok(ps)
     }
 
+    /// Scan the source from scratch and drop every cached row
+    ///
+    /// Call this whenever something changes how the whole text is laid out: the terminal size,
+    /// line numbers, wrapping, the search term or the data source itself.
     pub(crate) fn reformat_display(&mut self) {
-        let format_result = screen::format_lines_into(
-            &mut self.screen.formatted_lines,
-            self.data_source.as_ref(),
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        );
+        self.screen.line_count = self.data_source.line_count();
+        self.screen.row_count = 0;
+        self.screen.max_line_length = 0;
+        self.lines_to_row_map = LinesRowMap::new();
+        #[cfg(feature = "search")]
+        self.search_state.search_idx.clear();
+
+        self.scan(0);
+        self.screen.window.invalidate();
+        self.screen.header.invalidate();
 
         #[cfg(feature = "search")]
         {
-            self.search_state.search_idx = format_result.append_search_idx;
             self.search_state.search_mark =
                 next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
         }
-        self.lines_to_row_map = format_result.lines_to_row_map;
-        self.screen.max_line_length = format_result.max_line_length;
+        self.format_prompt();
+    }
 
-        self.screen.line_count = self.data_source.line_count();
-        self.screen.unterminated = format_result.num_unterminated;
-        // Snapshot the raw tail line while it is open so the diff check can detect appends
-        // that merge into it
-        self.screen.tail_line = if format_result.num_unterminated > 0 {
-            self.data_source
-                .line(self.screen.line_count - 1)
-                .map(Cow::into_owned)
+    /// Pick up what was appended to the source since the last scan
+    ///
+    /// Only the lines from the last one on are scanned again (the last line may have been
+    /// unterminated and grown), and cached rows are only dropped when they overlap them. A
+    /// source that shrank, or one whose line number gutter got wider, needs a full
+    /// [`reformat_display`](Self::reformat_display) instead.
+    pub(crate) fn refresh_from_source(&mut self) {
+        let old_count = self.screen.line_count;
+        let new_count = self.data_source.line_count();
+        let gutter_changed = self.line_numbers.is_on()
+            && minus_core::utils::digits(new_count) != minus_core::utils::digits(old_count);
+        if new_count < old_count || gutter_changed {
+            self.reformat_display();
+            return;
+        }
+
+        let from_line = if self.screen.unterminated > 0 {
+            old_count.saturating_sub(1)
+        } else {
+            old_count
+        };
+        let first_row = self
+            .lines_to_row_map
+            .get(from_line)
+            .copied()
+            .unwrap_or(self.screen.row_count);
+
+        self.screen.line_count = new_count;
+        self.scan(from_line);
+
+        if self.screen.window.end() > first_row {
+            self.screen.window.invalidate();
+        }
+        if self.screen.header.end() > first_row {
+            self.screen.header.invalidate();
+        }
+        self.format_prompt();
+    }
+
+    /// Scan lines `from_line..` of the source into the row map and the screen's statistics
+    fn scan(&mut self, from_line: usize) {
+        let layout = RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            self.screen.line_count,
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        );
+        let mut stats = ScanStats {
+            row_count: self.screen.row_count,
+            max_line_length: self.screen.max_line_length,
+            #[cfg(feature = "search")]
+            search_idx: std::mem::take(&mut self.search_state.search_idx),
+        };
+        scan_lines(
+            self.data_source.as_ref(),
+            &layout,
+            from_line,
+            &mut self.lines_to_row_map,
+            &mut stats,
+        );
+
+        self.screen.row_count = stats.row_count;
+        self.screen.max_line_length = stats.max_line_length;
+        #[cfg(feature = "search")]
+        {
+            self.search_state.search_idx = stats.search_idx;
+        }
+
+        // An open last line is the only one new data can merge into. Remember its rows and
+        // content so the diff check can spot appends that don't change the line count.
+        let count = self.screen.line_count;
+        let open = count > 0 && !self.data_source.last_line_terminated();
+        self.screen.unterminated = if open {
+            let tail_row = self.lines_to_row_map.get(count - 1).copied();
+            self.screen.row_count - tail_row.unwrap_or(self.screen.row_count)
+        } else {
+            0
+        };
+        self.screen.tail_line = if open {
+            self.data_source.line(count - 1).map(Cow::into_owned)
         } else {
             None
         };
-        self.format_prompt();
+    }
+
+    /// Format the rows `start..end` into the cache unless it already holds them
+    ///
+    /// Everything that reads rows to draw them calls this first, then reads them back with
+    /// [`Screen::row`]. A range inside the sticky header is served from the header's own
+    /// cache; any other range gets a window of one extra page on each side so scrolling by
+    /// a few rows stays cheap.
+    pub(crate) fn ensure_rows(&mut self, start: usize, end: usize) {
+        let row_count = self.screen.row_count;
+        let range = start..end.min(row_count);
+        let frozen = self.frozen_rows();
+        let in_header = range.end <= frozen;
+
+        let (cache, wanted) = if in_header {
+            (&self.screen.header, 0..frozen)
+        } else {
+            let page = self.rows.max(1);
+            (
+                &self.screen.window,
+                range.start.saturating_sub(page)..range.end.saturating_add(page).min(row_count),
+            )
+        };
+        if cache.covers(&range) {
+            return;
+        }
+
+        let layout = RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            self.screen.line_count,
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        );
+        let rows = format_row_range(
+            self.data_source.as_ref(),
+            &layout,
+            &self.lines_to_row_map,
+            row_count,
+            wanted.clone(),
+        );
+        let cache = if in_header {
+            &mut self.screen.header
+        } else {
+            &mut self.screen.window
+        };
+        cache.set(wanted.start, rows);
+    }
+
+    /// Every formatted row, for tests that check the layout of the whole text
+    #[cfg(test)]
+    pub(crate) fn all_rows(&self) -> Vec<String> {
+        let layout = RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            self.screen.line_count,
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        );
+        format_row_range(
+            self.data_source.as_ref(),
+            &layout,
+            &self.lines_to_row_map,
+            self.screen.row_count,
+            0..self.screen.row_count,
+        )
     }
 
     /// Checks whether the data source changed since the last formatting
@@ -347,7 +492,9 @@ impl PagerState {
             return true;
         }
         if self.screen.unterminated > 0 {
-            return src.line(new_count - 1).as_deref() != self.screen.tail_line.as_deref();
+            // Terminating the tail leaves its text as it was, so check that as well
+            return src.last_line_terminated()
+                || src.line(new_count - 1).as_deref() != self.screen.tail_line.as_deref();
         }
         false
     }
@@ -603,14 +750,21 @@ impl PagerState {
         Some(selected.join("\n"))
     }
 
-    pub(crate) fn render_rows_for_display(&self, start: usize, end: usize) -> Vec<Cow<'_, str>> {
+    /// The rows `start..end` ready to be written to the terminal, with the selection highlighted
+    /// and horizontal scrolling applied. Formats them first if they aren't cached.
+    pub(crate) fn render_rows_for_display(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> Vec<Cow<'_, str>> {
+        self.ensure_rows(start, end);
         (start..end)
             .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
             .collect()
     }
 
     fn render_row_for_display(&self, absolute_row: usize) -> Option<Cow<'_, str>> {
-        let raw_row = self.screen.formatted_lines.get(absolute_row)?;
+        let raw_row = self.screen.row(absolute_row)?;
         let Some((start_col, end_col)) = self.selection_bounds_for_row(absolute_row) else {
             return Some(if self.screen.line_wrapping {
                 raw_row.into()
@@ -909,6 +1063,178 @@ mod tests {
         assert_eq!(ps.extract_selection().as_deref(), Some("cdefghi\njklm"));
     }
 
+    fn numbered_source(lines: usize) -> InMemorySource {
+        let mut source = InMemorySource::new();
+        for i in 0..lines {
+            source.append(&format!("line {i}\n"));
+        }
+        source
+    }
+
+    #[test]
+    fn window_serves_the_viewport_with_a_margin_and_follows_scrolling() {
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(numbered_source(1000));
+        ps.reformat_display();
+        assert_eq!(ps.screen.formatted_lines_count(), 1000);
+        // Nothing is formatted until it is asked for
+        assert_eq!(ps.screen.row(0), None);
+
+        // 10 terminal rows: the 9 viewport rows plus a page of margin below
+        ps.ensure_rows(0, 9);
+        assert_eq!(ps.screen.row(0), Some("line 0"));
+        assert_eq!(ps.screen.row(18), Some("line 18"));
+        assert_eq!(ps.screen.row(19), None);
+
+        // Scrolling inside the margin reuses the window as it is
+        ps.ensure_rows(5, 14);
+        assert_eq!(ps.screen.window.len(), 19);
+
+        // A jump replaces the window instead of growing it
+        ps.ensure_rows(500, 509);
+        assert_eq!(ps.screen.row(0), None);
+        assert_eq!(ps.screen.row(490), Some("line 490"));
+        assert_eq!(ps.screen.row(518), Some("line 518"));
+        assert_eq!(ps.screen.window.len(), 29);
+
+        // Past the end it is clamped to the rows that exist
+        ps.ensure_rows(995, 1005);
+        assert_eq!(ps.screen.row(999), Some("line 999"));
+        assert_eq!(ps.screen.row(1000), None);
+    }
+
+    #[test]
+    fn cached_rows_stay_bounded_for_a_huge_source() {
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(numbered_source(100_000));
+        ps.reformat_display();
+        assert_eq!(ps.screen.formatted_lines_count(), 100_000);
+
+        for mark in [0, 50_000, 99_990, 10, 70_000] {
+            ps.upper_mark = mark;
+            let rows = ps.render_rows_for_display(mark, mark + 9);
+            assert_eq!(rows.len(), 9);
+            // viewport plus a page of margin on each side, never more
+            assert!(ps.screen.window.len() <= 9 + 2 * ps.rows, "at {mark}");
+        }
+    }
+
+    #[test]
+    fn sticky_header_has_its_own_cache() {
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(numbered_source(1000));
+        ps.frozen_lines = 2;
+        ps.reformat_display();
+
+        ps.ensure_rows(0, 2);
+        ps.ensure_rows(500, 507);
+        // Scrolling the content doesn't evict the header
+        assert_eq!(ps.screen.row(1), Some("line 1"));
+        assert_eq!(ps.screen.row(500), Some("line 500"));
+    }
+
+    /// A fresh full scan of the same source, to compare an incrementally refreshed state with
+    fn full_rescan(ps: &PagerState, source: &std::sync::Arc<Mutex<InMemorySource>>) -> PagerState {
+        let mut fresh = PagerState::new().unwrap();
+        fresh.cols = ps.cols;
+        fresh.line_numbers = ps.line_numbers;
+        fresh.data_source = Box::new(source.clone());
+        fresh.reformat_display();
+        fresh
+    }
+
+    use parking_lot::Mutex;
+
+    #[test]
+    fn incremental_refresh_matches_a_full_rescan() {
+        // Chunks that end mid-line, merge into the open last line, wrap, and grow the number
+        // of digits in the line number gutter (9 -> 10 and 99 -> 100 lines)
+        for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
+            let source = std::sync::Arc::new(Mutex::new(InMemorySource::new()));
+            let mut ps = PagerState::new().unwrap();
+            ps.cols = 15;
+            ps.line_numbers = line_numbers;
+            ps.data_source = Box::new(source.clone());
+            ps.reformat_display();
+
+            let mut state = 7_u64;
+            for step in 0..300 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let chunk = match state >> 61 {
+                    0 => "x".to_string(),
+                    1 => "a few words that need wrapping\n".to_string(),
+                    2 => "\n".to_string(),
+                    3 => format!("tail {step} "),
+                    _ => format!("line {step}\n"),
+                };
+                source.lock().append(&chunk);
+
+                if ps.source_changed(ps.data_source.as_ref()) {
+                    ps.refresh_from_source();
+                }
+                // Read the rows now and then so the window caches have something to drop
+                if step % 7 == 0 {
+                    ps.ensure_rows(0, 8);
+                }
+
+                let fresh = full_rescan(&ps, &source);
+                assert_eq!(ps.screen.row_count, fresh.screen.row_count, "step {step}");
+                assert_eq!(ps.screen.line_count, fresh.screen.line_count);
+                assert_eq!(ps.screen.unterminated, fresh.screen.unterminated);
+                assert_eq!(ps.screen.max_line_length, fresh.screen.max_line_length);
+                assert_eq!(ps.all_rows(), fresh.all_rows(), "step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn refresh_only_drops_rows_it_changed() {
+        let source = std::sync::Arc::new(Mutex::new(numbered_source(1000)));
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(source.clone());
+        ps.reformat_display();
+        ps.ensure_rows(0, 9);
+
+        // New lines far below the cached rows leave them alone
+        source.lock().append("new line\n");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+        ps.refresh_from_source();
+        assert_eq!(ps.screen.formatted_lines_count(), 1001);
+        assert_eq!(ps.screen.row(0), Some("line 0"));
+
+        // More whole lines don't touch rows that are already formatted
+        ps.ensure_rows(995, 1001);
+        source.lock().append("par");
+        ps.refresh_from_source();
+        assert_eq!(ps.screen.row(995), Some("line 995"));
+
+        // The open last line is the only row that can change, and the window holding it is
+        // dropped when it does
+        ps.ensure_rows(995, 1002);
+        assert_eq!(ps.screen.row(1001), Some("par"));
+        source.lock().append("tial\n");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+        ps.refresh_from_source();
+        assert_eq!(ps.screen.row(995), None);
+        ps.ensure_rows(995, 1002);
+        assert_eq!(ps.screen.row(1001), Some("partial"));
+    }
+
+    #[test]
+    fn refresh_falls_back_to_a_full_scan_when_the_source_shrinks() {
+        let source = std::sync::Arc::new(Mutex::new(numbered_source(50)));
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(source.clone());
+        ps.reformat_display();
+
+        source.lock().replace("only\n");
+        ps.refresh_from_source();
+        assert_eq!(ps.all_rows(), ["only"]);
+        assert_eq!(ps.screen.line_count, 1);
+    }
+
     #[test]
     fn source_changed_tracks_appends() {
         use parking_lot::Mutex;
@@ -943,6 +1269,15 @@ mod tests {
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.reformat_display();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
+
+        // Terminating a tail whose text stays the same is a change too
+        source.lock().append("jkl");
+        ps.refresh_from_source();
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
+        source.lock().append("\n");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+        ps.refresh_from_source();
+        assert_eq!(ps.screen.unterminated, 0);
 
         // A complete source short-circuits the check
         source.lock().finish();

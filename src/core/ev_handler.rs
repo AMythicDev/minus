@@ -474,7 +474,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
 
-        assert_eq!(ps.screen.formatted_lines, vec![TEST_STR.to_string()]);
+        assert_eq!(ps.all_rows(), vec![TEST_STR.to_string()]);
     }
 
     #[test]
@@ -487,7 +487,7 @@ mod tests {
         ps.reformat_display();
 
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             vec![TEST_STR.to_string(), TEST_STR.to_string()]
         );
     }
@@ -543,8 +543,7 @@ mod tests {
         );
         assert!(ps.help_state.is_some());
         assert!(
-            ps.screen
-                .formatted_lines
+            ps.all_rows()
                 .iter()
                 .any(|row| row.contains("COMMAND SUMMARY"))
         );
@@ -559,7 +558,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert!(ps.help_state.is_none());
-        assert_eq!(ps.screen.formatted_lines, vec!["original text".to_string()]);
+        assert_eq!(ps.all_rows(), vec!["original text".to_string()]);
 
         // Showing help then exiting with Exit returns to pager
         handle_event(
@@ -578,7 +577,7 @@ mod tests {
         );
         assert!(ps.help_state.is_none());
         assert!(!is_exited.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(ps.screen.formatted_lines, vec!["original text".to_string()]);
+        assert_eq!(ps.all_rows(), vec!["original text".to_string()]);
     }
 
     #[test]

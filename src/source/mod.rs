@@ -47,6 +47,9 @@ use std::{borrow::Cow, fmt, sync::Arc};
 
 use parking_lot::Mutex;
 
+mod file;
+pub use file::FileSource;
+
 /// Defines how minus loads text data on demand
 ///
 /// Implementing this trait allows end-applications to plug their own text origins into minus

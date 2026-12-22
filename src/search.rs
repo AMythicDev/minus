@@ -52,7 +52,7 @@
 
 #![allow(unused_imports)]
 use crate::minus_core::utils::{LinesRowMap, display, term};
-use crate::screen::Screen;
+use crate::screen::{RowLayout, Screen};
 use crate::source::DataSource;
 use crate::{LineNumbers, PagerState};
 use crate::{error::MinusError, input::HashedEventRegister, minus_core::utils, screen};
@@ -159,6 +159,8 @@ pub struct IncrementalSearchOpts<'a> {
     content_rows: usize,
     /// Rows of the sticky header that stay on screen
     frozen_rows: usize,
+    /// How the text of [`Self::screen`] is laid out into rows
+    layout: RowLayout<'a>,
 }
 
 impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
@@ -173,7 +175,38 @@ impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
             cols: ps.cols,
             content_rows: ps.viewport().content_rows(),
             frozen_rows: ps.frozen_rows(),
+            layout: RowLayout::new(
+                ps.line_numbers,
+                ps.cols,
+                ps.screen.line_wrapping,
+                ps.screen.line_count,
+                ps.search_state.search_term.as_ref(),
+            ),
         }
+    }
+}
+
+impl<'a> IncrementalSearchOpts<'a> {
+    /// The formatted display rows `range`. Rows that are cached are borrowed, the rest are
+    /// formatted from the source.
+    fn rows(&self, range: std::ops::Range<usize>) -> Vec<Cow<'a, str>> {
+        let screen: &'a Screen = self.screen;
+        let range = range.start..range.end.min(screen.row_count);
+        if range.clone().all(|row| screen.row(row).is_some()) {
+            return range
+                .filter_map(|row| screen.row(row).map(Cow::Borrowed))
+                .collect();
+        }
+        screen::format_row_range(
+            self.source,
+            &self.layout,
+            self.lines_to_row_map,
+            screen.row_count,
+            range,
+        )
+        .into_iter()
+        .map(Cow::Owned)
+        .collect()
     }
 }
 
@@ -290,10 +323,9 @@ fn preview_line<'a>(
                 }
                 Cow::Owned(sfr.to_string())
             } else {
-                iso.screen.formatted_lines.get(row_start + i).map_or_else(
-                    || Cow::Owned(sfr.to_string()),
-                    |s| Cow::Borrowed(s.as_str()),
-                )
+                iso.screen
+                    .row(row_start + i)
+                    .map_or_else(|| Cow::Owned(sfr.to_string()), Cow::Borrowed)
             }
         })
         .collect::<Vec<Cow<str>>>();
@@ -366,14 +398,7 @@ fn incremental_preview<'a>(
         let to_insert = um.saturating_sub(start);
         let shift = visible_lines.len();
 
-        visible_lines.extend(
-            iso.screen
-                .formatted_lines
-                .iter()
-                .skip(start)
-                .take(to_insert)
-                .map(Into::into),
-        );
+        visible_lines.extend(iso.rows(start..start + to_insert));
         visible_lines.rotate_left(shift);
     }
 
@@ -407,14 +432,7 @@ fn incremental_preview<'a>(
     {
         let missing = iso.content_rows - visible_lines.len();
         let next = um + visible_lines.len();
-        visible_lines.extend(
-            iso.screen
-                .formatted_lines
-                .iter()
-                .skip(next)
-                .take(missing)
-                .map(|r| Cow::Borrowed(r.as_str())),
-        );
+        visible_lines.extend(iso.rows(next..next + missing));
     }
 
     if upper_mark.is_some() {
@@ -457,11 +475,17 @@ where
     // display the lines from the same location and in the same way as before the search even
     // started. Basically print it exactly how it looked before pressing `/` or `?`,
     let reset_screen = |out: &mut O, so: &SearchOpts<'_>| -> crate::Result {
+        // The header followed by the page that was on screen
+        let rows: Vec<Cow<str>> = iso
+            .rows(0..iso.frozen_rows)
+            .into_iter()
+            .chain(iso.rows(initial_upper_mark..initial_upper_mark + iso.content_rows))
+            .collect();
         display::write_text_checked(
             out,
-            &screen.formatted_lines,
+            &rows,
             iso.frozen_rows,
-            initial_upper_mark,
+            iso.frozen_rows,
             so.rows.into(),
             so.cols.into(),
             screen.line_wrapping,
@@ -488,11 +512,9 @@ where
     };
 
     // Draw the sticky header followed by the incrementally searched lines
-    let rows: Vec<Cow<str>> = screen
-        .formatted_lines
-        .iter()
-        .take(iso.frozen_rows)
-        .map(|r| Cow::Borrowed(r.as_str()))
+    let rows: Vec<Cow<str>> = iso
+        .rows(0..iso.frozen_rows)
+        .into_iter()
         .chain(visible_lines)
         .collect();
     display::write_text_checked(

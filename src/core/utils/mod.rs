@@ -23,6 +23,17 @@ impl LinesRowMap {
         self.0.push(ln);
     }
 
+    /// Forget every line from `line` on
+    pub fn truncate(&mut self, line: usize) {
+        self.0.truncate(line);
+    }
+
+    /// Number of lines mapped
+    #[cfg(test)]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn get(&self, ln: usize) -> Option<&usize> {
         self.0.get(ln)
     }

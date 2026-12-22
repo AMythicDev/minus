@@ -108,7 +108,12 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         // If number of lines of text is less than available rows, write everything and quit
         // unless run_no_overflow is set to true
         if ps.screen.formatted_lines_count() <= ps.rows && !ps.run_no_overflow {
-            write_raw_lines(&mut *out, &ps.screen.formatted_lines, Some("\r"))?;
+            let row_count = ps.screen.row_count;
+            ps.ensure_rows(0, row_count);
+            let rows: Vec<&str> = (0..row_count)
+                .filter_map(|row| ps.screen.row(row))
+                .collect();
+            write_raw_lines(&mut *out, &rows, Some("\r"))?;
             drop(out);
             ps.exit();
             *RUNMODE.lock() = RunMode::Uninitialized;
@@ -280,7 +285,7 @@ fn start_reactor(
             if should_reformat {
                 let (follow, fmt_count) = {
                     let mut p = ps.lock();
-                    p.reformat_display();
+                    p.refresh_from_source();
                     (p.follow_output, p.screen.formatted_lines_count())
                 };
                 if follow {

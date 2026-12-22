@@ -19,7 +19,7 @@ mod source_reformat {
         let mut ps = PagerState::new().unwrap();
         ps.data_source = Box::new(source_from_chunks(&[TEXT1, TEXT2]));
         ps.reformat_display();
-        assert_eq!(ps.screen.formatted_lines, vec![format!("{TEXT1}{TEXT2}")]);
+        assert_eq!(ps.all_rows(), vec![format!("{TEXT1}{TEXT2}")]);
     }
 
     #[test]
@@ -34,10 +34,7 @@ mod source_reformat {
         ]));
         ps.reformat_display();
 
-        assert_eq!(
-            ps.screen.formatted_lines,
-            vec![TEXT1.to_string(), TEXT2.to_string()]
-        );
+        assert_eq!(ps.all_rows(), vec![TEXT1.to_string(), TEXT2.to_string()]);
     }
 
     #[test]
@@ -54,7 +51,7 @@ mod source_reformat {
         ps.reformat_display();
 
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             vec![
                 "hello,".to_string(),
                 "this is a test".to_string(),
@@ -77,7 +74,7 @@ mod source_reformat {
         ps.reformat_display();
 
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             vec![
                 "This line has trailing whitespace           This has leading whitespace",
                 "   This has whitespace on both sides   Andthishasnone"
@@ -100,7 +97,7 @@ mod source_reformat {
         ps.reformat_display();
 
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             vec![
                 "this is a",
                 "normal line",
@@ -129,27 +126,27 @@ mod source_reformat {
         ps.data_source = Box::new(source.clone());
 
         ps.reformat_display();
-        assert_eq!(ps.screen.formatted_lines, vec![LINES[0].to_owned()]);
+        assert_eq!(ps.all_rows(), vec![LINES[0].to_owned()]);
 
         source.lock().append(LINES[1]);
         ps.reformat_display();
 
         let line = LINES[..2].join("");
-        assert_eq!(ps.screen.formatted_lines, vec![line]);
+        assert_eq!(ps.all_rows(), vec![line]);
 
         source.lock().append(LINES[2]);
         ps.reformat_display();
 
         let mut line = LINES[..3].join("");
         line.pop();
-        assert_eq!(ps.screen.formatted_lines, vec![line]);
+        assert_eq!(ps.all_rows(), vec![line]);
 
         source.lock().append(LINES[3]);
         ps.reformat_display();
 
         let joined = LINES.join("");
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             joined
                 .lines()
                 .map(ToString::to_string)
@@ -166,7 +163,7 @@ mod source_reformat {
         ps.reformat_display();
 
         assert_eq!(
-            ps.screen.formatted_lines,
+            ps.all_rows(),
             TEST.lines()
                 .map(ToString::to_string)
                 .collect::<Vec<String>>()
@@ -358,12 +355,8 @@ mod selection_copy {
             "aaaaaaaaa bbbbbbbbb ccccccccc\n",
         ));
         ps.reformat_display();
-        let rows = ps.screen.formatted_lines.len();
-        assert!(
-            rows > 1,
-            "line should wrap: {:?}",
-            ps.screen.formatted_lines
-        );
+        let rows = ps.all_rows().len();
+        assert!(rows > 1, "line should wrap: {:?}", ps.all_rows());
         ps.selection_anchor = Some(Selection {
             absolute_row: rows - 1,
             col: 0,

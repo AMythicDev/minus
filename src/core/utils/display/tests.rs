@@ -357,7 +357,7 @@ mod draw_for_change_tests {
             Clear(ClearType::CurrentLine)
         )
         .unwrap();
-        for line in &ps.screen.formatted_lines[9..12] {
+        for line in &ps.all_rows()[9..12] {
             writeln!(res, "\r{line}").unwrap();
         }
         write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
@@ -381,7 +381,7 @@ mod draw_for_change_tests {
             Clear(ClearType::CurrentLine)
         )
         .unwrap();
-        for line in &ps.screen.formatted_lines[50..59] {
+        for line in &ps.all_rows()[50..59] {
             writeln!(res, "\r{line}").unwrap();
         }
         write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
@@ -394,7 +394,9 @@ mod draw_for_change_tests {
     #[test]
     fn no_overflow_change() {
         let mut ps = create_pager_state();
-        ps.screen.formatted_lines.truncate(5);
+        // Fewer rows than the terminal has: there is nothing to scroll
+        ps.data_source = Box::new(InMemorySource::from("L0\nL1\nL2\nL3\nL4\n"));
+        ps.reformat_display();
         let mut out = Vec::with_capacity(100);
         let mut new_upper_mark = 10;
 
@@ -413,7 +415,7 @@ mod draw_for_change_tests {
 
         let mut res = Vec::new();
         write!(res, "{}{}", ScrollDown(9), MoveTo(0, 0)).unwrap();
-        for line in &ps.screen.formatted_lines[20..29] {
+        for line in &ps.all_rows()[20..29] {
             writeln!(res, "\r{line}").unwrap();
         }
         write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
