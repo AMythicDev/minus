@@ -269,6 +269,16 @@ pub enum LineNumbers {
 impl LineNumbers {
     const EXTRA_PADDING: usize = 5;
 
+    /// Columns taken by the line number gutter: the number, a '.', and trailing spaces
+    pub(crate) const fn gutter_width(digits: usize) -> usize {
+        digits + Self::EXTRA_PADDING + 2
+    }
+
+    /// Columns left for wrapped text next to the gutter (one spare column is kept free)
+    pub(crate) const fn wrap_cols(cols: usize, digits: usize) -> usize {
+        cols.saturating_sub(Self::gutter_width(digits) + 1)
+    }
+
     /// Returns `true` if `self` can be inverted (i.e, `!self != self`), see
     /// the documentation for the variants to know if they are invertible or
     /// not.

@@ -103,11 +103,6 @@ pub enum MinusError {
     #[cfg(feature = "search")]
     #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
     SearchExpError(#[from] RegexError),
-
-    #[cfg(test)]
-    #[error(transparent)]
-    #[cfg_attr(docsrs, doc(cfg(feature = "tokio")))]
-    JoinError(#[from] tokio::task::JoinError),
 }
 
 // Just for  convenience helper which is useful in many places

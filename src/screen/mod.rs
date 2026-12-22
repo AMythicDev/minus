@@ -83,11 +83,7 @@ impl fmt::Display for SearchFormattedRow<'_, '_> {
             write!(
                 f,
                 "{}",
-                search::highlight_matches_args(
-                    self.row.raw_row(),
-                    self.search_term.unwrap(),
-                    false
-                )
+                search::highlight_matches_args(self.row.raw_row(), self.search_term.unwrap())
             )
         } else {
             f.write_str(self.row.raw_row())
@@ -551,6 +547,52 @@ where
     fr
 }
 
+/// Wrap `line` into display rows. The single place where wrapping happens, so the formatter and
+/// [`wrapped_row_start_chars`] can't disagree.
+fn wrap_line(line: &str, cols: usize) -> Vec<Cow<'_, str>> {
+    textwrap::wrap(line, cols.max(1))
+}
+
+/// Number of visible characters in `line` that come before display row `row` of its wrapped form.
+///
+/// Inverse of the wrapping done by [`format_line`]: it accounts for whitespace dropped at breaks
+/// and ignores escape sequences.
+pub(crate) fn wrapped_row_start_chars(line: &str, cols: usize, row: usize) -> usize {
+    let rows = wrap_line(line, cols);
+    match rows.get(row) {
+        // Borrowed rows are slices of `line`, so their offset skips dropped break whitespace.
+        Some(Cow::Borrowed(r)) => {
+            visible_chars(&line[..r.as_ptr() as usize - line.as_ptr() as usize]).count()
+        }
+        // shortcut: owned rows can't be located, so sum visible lengths; off by dropped break
+        // whitespace. textwrap's default options never produce them.
+        _ => rows
+            .iter()
+            .take(row)
+            .map(|r| visible_chars(r).count())
+            .sum(),
+    }
+}
+
+/// Iterate over the characters of `line` that are shown on screen, skipping `\x1b[...` escapes.
+pub(crate) fn visible_chars(line: &str) -> impl Iterator<Item = char> + '_ {
+    let mut chars = line.chars().peekable();
+    std::iter::from_fn(move || {
+        loop {
+            let c = chars.next()?;
+            if c != '\x1b' || chars.peek() != Some(&'[') {
+                return Some(c);
+            }
+            chars.next();
+            for c in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+        }
+    })
+}
+
 /// Make every wrapped row self-contained for SGR styling: reopen the styles still active at
 /// the start of a row and reset at its end, so redrawing a single row keeps its colours.
 fn carry_sgr(rows: Vec<Cow<'_, str>>) -> Vec<Cow<'_, str>> {
@@ -608,16 +650,16 @@ pub(crate) fn format_line(
     //
     // We reduce this from the number of available columns as this space cannot be used for
     // actual line display when wrapping the lines
-    let padding = len_line_number + LineNumbers::EXTRA_PADDING + 1;
+    let padding = LineNumbers::gutter_width(len_line_number) - 1;
 
     // Wrap the line and return an iterator over all the rows
     let enumerated_rows = if line_wrapping {
         let cols_avail = if line_numbers {
-            cols.saturating_sub(padding + 2)
+            LineNumbers::wrap_cols(cols, len_line_number)
         } else {
             cols
         };
-        carry_sgr(textwrap::wrap(line, cols_avail))
+        carry_sgr(wrap_line(line, cols_avail))
     } else {
         vec![Cow::from(line)]
     }

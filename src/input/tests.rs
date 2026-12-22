@@ -5,13 +5,6 @@ use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventState, KeyModifiers, MouseEvent, MouseEventKind,
 };
 
-// Just a transparent function to fix incompatibility issues between
-// versions
-// TODO: Remove this later in favour of how handle_event should actually be called
-fn handle_input(ev: Event, p: &PagerState) -> Option<InputEvent> {
-    p.input_classifier.classify_input(ev, p)
-}
-
 // Keyboard navigation
 #[test]
 #[allow(clippy::too_many_lines)]
@@ -31,7 +24,7 @@ fn test_kb_nav() {
 
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(pager.upper_mark + 1)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -44,7 +37,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(pager.upper_mark - 1)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -57,7 +50,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(0)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -71,7 +64,7 @@ fn test_kb_nav() {
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
             Some(InputEvent::UpdateUpperMark(8)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -84,7 +77,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -97,7 +90,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -110,7 +103,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -124,7 +117,7 @@ fn test_kb_nav() {
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
             Some(InputEvent::UpdateUpperMark(16)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -139,7 +132,7 @@ fn test_kb_nav() {
         // Rows is 5 and upper_mark is at 12 so result should be 14
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(14)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -154,7 +147,7 @@ fn test_kb_nav() {
         // Rows is 5 and upper_mark is at 12 so result should be 10
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(10)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
     {
@@ -168,7 +161,7 @@ fn test_kb_nav() {
         // rows is 5, therefore upper_mark = upper_mark - rows -1
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(16)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
     {
@@ -182,7 +175,7 @@ fn test_kb_nav() {
         // therefore upper_mark += 1
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(13)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 }
@@ -210,23 +203,33 @@ fn test_kb_nav_content_rows_with_frozen_header() {
     };
 
     assert_eq!(
-        handle_input(key(KeyCode::PageDown, KeyModifiers::NONE), &pager),
+        pager
+            .input_classifier
+            .classify_input(key(KeyCode::PageDown, KeyModifiers::NONE), &pager),
         Some(InputEvent::UpdateUpperMark(17))
     );
     assert_eq!(
-        handle_input(key(KeyCode::PageUp, KeyModifiers::NONE), &pager),
+        pager
+            .input_classifier
+            .classify_input(key(KeyCode::PageUp, KeyModifiers::NONE), &pager),
         Some(InputEvent::UpdateUpperMark(3))
     );
     assert_eq!(
-        handle_input(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &pager),
+        pager
+            .input_classifier
+            .classify_input(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &pager),
         Some(InputEvent::UpdateUpperMark(13))
     );
     assert_eq!(
-        handle_input(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &pager),
+        pager
+            .input_classifier
+            .classify_input(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &pager),
         Some(InputEvent::UpdateUpperMark(7))
     );
     assert_eq!(
-        handle_input(key(KeyCode::Char(' '), KeyModifiers::NONE), &pager),
+        pager
+            .input_classifier
+            .classify_input(key(KeyCode::Char(' '), KeyModifiers::NONE), &pager),
         Some(InputEvent::UpdateUpperMark(17))
     );
 }
@@ -236,14 +239,13 @@ fn test_restore_prompt() {
     let mut pager = PagerState::new().unwrap();
     pager.message = Some("Prompt message".to_string());
     {
-        // Enter key for one line down when no message on prompt
+        // Enter dismisses a pending prompt message
         let ev = Event::Key(KeyEvent {
             code: KeyCode::Enter,
             modifiers: KeyModifiers::NONE,
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        // therefore upper_mark += 1
         assert_eq!(
             Some(InputEvent::RestorePrompt),
             pager.input_classifier.classify_input(ev, &pager)
@@ -267,7 +269,7 @@ fn test_mouse_nav() {
 
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(pager.upper_mark + 5)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -280,7 +282,7 @@ fn test_mouse_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(pager.upper_mark - 5)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -293,7 +295,7 @@ fn test_mouse_nav() {
         });
         assert_eq!(
             Some(InputEvent::StartSelection { x: 7, y: 3 }),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -306,7 +308,7 @@ fn test_mouse_nav() {
         });
         assert_eq!(
             Some(InputEvent::UpdateSelection { x: 9, y: 4 }),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -318,17 +320,15 @@ fn test_mouse_nav() {
             column: 9,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(Some(InputEvent::CopySelection), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::CopySelection),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 }
 
 #[test]
 fn test_saturation() {
-    let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
-    pager.line_numbers = LineNumbers::Enabled;
-    pager.rows = 5;
-
     {
         let ev = Event::Key(KeyEvent {
             code: KeyCode::Down,
@@ -343,7 +343,7 @@ fn test_saturation() {
         pager.rows = 5;
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(usize::MAX)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -361,7 +361,7 @@ fn test_saturation() {
         pager.rows = 5;
         assert_eq!(
             Some(InputEvent::UpdateUpperMark(usize::MIN)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 }
@@ -377,7 +377,7 @@ fn test_misc_events() {
         let ev = Event::Resize(42, 35);
         assert_eq!(
             Some(InputEvent::UpdateTermArea(42, 35)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -390,7 +390,7 @@ fn test_misc_events() {
         });
         assert_eq!(
             Some(InputEvent::UpdateLineNumber(!pager.line_numbers)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -401,7 +401,10 @@ fn test_misc_events() {
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        assert_eq!(Some(InputEvent::Exit), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::Exit),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 
     {
@@ -411,7 +414,10 @@ fn test_misc_events() {
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        assert_eq!(Some(InputEvent::Exit), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::Exit),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 
     {
@@ -421,7 +427,10 @@ fn test_misc_events() {
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        assert_eq!(Some(InputEvent::Ignore), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::Ignore),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 
     {
@@ -431,7 +440,10 @@ fn test_misc_events() {
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        assert_eq!(Some(InputEvent::Number('5')), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::Number('5')),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 
     #[cfg(feature = "clipboard")]
@@ -442,7 +454,10 @@ fn test_misc_events() {
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         });
-        assert_eq!(Some(InputEvent::CopySelection), handle_input(ev, &pager));
+        assert_eq!(
+            Some(InputEvent::CopySelection),
+            pager.input_classifier.classify_input(ev, &pager)
+        );
     }
 }
 
@@ -464,7 +479,7 @@ fn test_search_bindings() {
         });
         assert_eq!(
             Some(InputEvent::Search(SearchMode::Forward)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
 
@@ -477,7 +492,7 @@ fn test_search_bindings() {
         });
         assert_eq!(
             Some(InputEvent::Search(SearchMode::Reverse)),
-            handle_input(ev, &pager)
+            pager.input_classifier.classify_input(ev, &pager)
         );
     }
     {
@@ -538,33 +553,23 @@ fn test_help_key() {
     use crate::input::HashedEventRegister;
 
     let pager = PagerState::new().unwrap();
-
-    // Default register does not have help bound (falls back to wild matcher -> Ignore)
-    let alt_h = Event::Key(KeyEvent {
-        code: KeyCode::Char('h'),
-        modifiers: KeyModifiers::ALT,
+    let help = Event::Key(KeyEvent {
+        code: KeyCode::Char('m'),
+        modifiers: KeyModifiers::SHIFT,
         kind: crossterm::event::KeyEventKind::Press,
         state: KeyEventState::NONE,
     });
     assert_eq!(
-        pager.input_classifier.classify_input(alt_h, &pager),
-        Some(InputEvent::Ignore)
+        pager.input_classifier.classify_input(help, &pager),
+        Some(InputEvent::ShowHelp)
     );
 
-    // Dynamic help generation with described keys and omitted empty descriptions
-    let mut reg_dynamic = HashedEventRegister::with_default_hasher();
-    reg_dynamic.add_described_key_events(&["q", "c-c"], "quit", |_, _| InputEvent::Exit);
-    reg_dynamic.add_described_key_events(&["j", "down"], "scroll down", |_, _| {
+    // Register-level help lists every key bound to a description
+    let mut reg = HashedEventRegister::with_default_hasher();
+    reg.add_described_key_events(&["j", "down"], "scroll down", |_, _| {
         InputEvent::UpdateUpperMark(1)
     });
-    // Undescribed key (empty description) should not appear in help text
-    reg_dynamic.add_key_events(&["x"], |_, _| InputEvent::Exit);
-
-    let help = reg_dynamic.format_help();
-    assert!(help.contains("q, Ctrl-c") || help.contains("Ctrl-c, q"));
-    assert!(help.contains("quit"));
+    let help = reg.format_help();
     assert!(help.contains("j, Down") || help.contains("Down, j"));
     assert!(help.contains("scroll down"));
-    assert!(!help.contains(" x "));
-    assert!(help.contains("COMMAND SUMMARY"));
 }

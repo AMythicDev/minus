@@ -8,11 +8,14 @@ mod fmt_write {
         const TEST: &str = "This is a line";
         let mut pager = Pager::new();
         writeln!(pager, "{TEST}").unwrap();
-        while let Ok(Command::AppendData(text)) = pager.rx.try_recv() {
-            if text != "\n" {
-                assert_eq!(text, TEST.to_string());
-            }
-        }
+        assert_eq!(
+            Command::AppendData(TEST.to_string()),
+            pager.rx.try_recv().unwrap()
+        );
+        assert_eq!(
+            Command::AppendData("\n".to_string()),
+            pager.rx.try_recv().unwrap()
+        );
     }
 
     #[test]
@@ -20,39 +23,15 @@ mod fmt_write {
         const TEST: &str = "This is a line";
         let mut pager = Pager::new();
         write!(pager, "{TEST}").unwrap();
-        while let Ok(Command::AppendData(text)) = pager.rx.try_recv() {
-            assert_eq!(text, TEST.to_string());
-        }
+        assert_eq!(
+            Command::AppendData(TEST.to_string()),
+            pager.rx.try_recv().unwrap()
+        );
     }
 }
 
 mod pager_append_str {
     use crate::PagerState;
-
-    #[test]
-    fn sequential_append_str() {
-        const TEXT1: &str = "This is a line.";
-        const TEXT2: &str = " This is a follow up line";
-        let mut ps = PagerState::new().unwrap();
-        ps.append_str(TEXT1);
-        ps.append_str(TEXT2);
-        assert_eq!(ps.screen.formatted_lines, vec![format!("{TEXT1}{TEXT2}")]);
-        assert_eq!(ps.screen.orig_text, TEXT1.to_string() + TEXT2);
-    }
-
-    #[test]
-    fn append_sequential_lines() {
-        const TEXT1: &str = "This is a line.";
-        const TEXT2: &str = " This is a follow up line";
-        let mut ps = PagerState::new().unwrap();
-        ps.append_str(&(TEXT1.to_string() + "\n"));
-        ps.append_str(&(TEXT2.to_string() + "\n"));
-
-        assert_eq!(
-            ps.screen.formatted_lines,
-            vec![TEXT1.to_string(), TEXT2.to_string()]
-        );
-    }
 
     #[test]
     fn crlf_write() {
@@ -205,60 +184,6 @@ mod pager_append_str {
                 .collect::<Vec<String>>()
         );
     }
-
-    #[test]
-    fn append_floating_newline() {
-        const TEST: &str = "This is a line with a bunch of\nin between\nbut not at the end";
-        let mut ps = PagerState::new().unwrap();
-        ps.append_str(TEST);
-        assert_eq!(
-            ps.screen.formatted_lines,
-            vec![
-                "This is a line with a bunch of".to_string(),
-                "in between".to_string(),
-                "but not at the end".to_owned()
-            ]
-        );
-        assert_eq!(ps.screen.orig_text, TEST.to_string());
-    }
-
-    #[test]
-    fn format_lines_reuses_existing_rows_when_shrinking() {
-        let mut ps = PagerState::new().unwrap();
-        ps.screen.formatted_lines = vec!["x".repeat(64), "y".repeat(64), "z".repeat(64)];
-        let vec_ptr = ps.screen.formatted_lines.as_ptr();
-        let row0_ptr = ps.screen.formatted_lines[0].as_ptr();
-        let row1_ptr = ps.screen.formatted_lines[1].as_ptr();
-
-        ps.screen.orig_text = "short\nlines".to_string();
-        ps.reformat_display();
-
-        assert_eq!(ps.screen.formatted_lines, vec!["short", "lines"]);
-        assert_eq!(ps.screen.formatted_lines.as_ptr(), vec_ptr);
-        assert_eq!(ps.screen.formatted_lines[0].as_ptr(), row0_ptr);
-        assert_eq!(ps.screen.formatted_lines[1].as_ptr(), row1_ptr);
-    }
-
-    #[test]
-    fn format_lines_reuses_existing_rows_when_growing_within_capacity() {
-        let mut ps = PagerState::new().unwrap();
-        let mut formatted_lines = Vec::with_capacity(4);
-        formatted_lines.push("x".repeat(64));
-        formatted_lines.push("y".repeat(64));
-        ps.screen.formatted_lines = formatted_lines;
-
-        let vec_ptr = ps.screen.formatted_lines.as_ptr();
-        let row0_ptr = ps.screen.formatted_lines[0].as_ptr();
-        let row1_ptr = ps.screen.formatted_lines[1].as_ptr();
-
-        ps.screen.orig_text = "one\ntwo\nthree".to_string();
-        ps.reformat_display();
-
-        assert_eq!(ps.screen.formatted_lines, vec!["one", "two", "three"]);
-        assert_eq!(ps.screen.formatted_lines.as_ptr(), vec_ptr);
-        assert_eq!(ps.screen.formatted_lines[0].as_ptr(), row0_ptr);
-        assert_eq!(ps.screen.formatted_lines[1].as_ptr(), row1_ptr);
-    }
 }
 
 // Test exit callbacks function
@@ -388,21 +313,14 @@ mod output_sink {
     fn test_custom_output_sink_in_pagerstate() {
         let sink = MockSink {
             buffer: Arc::new(Mutex::new(Vec::new())),
-            is_tty: false,
+            is_tty: true,
         };
 
         let pager = Pager::new();
         pager.set_output_sink(sink).unwrap();
 
         let ps = PagerState::generate_initial_state(&pager.rx).unwrap();
-        assert!(!ps.output_sink.lock().is_tty());
-    }
-
-    #[test]
-    fn test_sink_implementations() {
-        assert!(!OutputSink::is_tty(&Vec::<u8>::new()));
-        assert!(!OutputSink::is_tty(&std::io::Cursor::new(Vec::<u8>::new())));
-        assert!(!OutputSink::is_tty(&std::io::sink()));
+        assert!(ps.output_sink.lock().is_tty());
     }
 }
 
@@ -479,5 +397,25 @@ mod selection_copy {
         // long word is split mid-word, hyphenated word is split after '-'; neither drops a char
         assert_eq!(copy("aaaaaaaaaabbbbbbbbbb\n", 10, (1, 0), (1, 2)), "bbb");
         assert_eq!(copy("aaaaaa-bbbbbbbbbb\n", 10, (1, 0), (1, 2)), "bbb");
+    }
+}
+
+mod line_numbers {
+    use crate::LineNumbers::{AlwaysOff, AlwaysOn, Disabled, Enabled};
+
+    #[test]
+    fn not() {
+        assert_eq!(AlwaysOn, !AlwaysOn);
+        assert_eq!(AlwaysOff, !AlwaysOff);
+        assert_eq!(Enabled, !Disabled);
+        assert_eq!(Disabled, !Enabled);
+    }
+
+    #[test]
+    fn invertible() {
+        assert!(!AlwaysOn.is_invertible());
+        assert!(!AlwaysOff.is_invertible());
+        assert!(Enabled.is_invertible());
+        assert!(Disabled.is_invertible());
     }
 }

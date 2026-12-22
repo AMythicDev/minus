@@ -360,7 +360,7 @@ pub fn get_horizontal_scroll_bounds(
     // Length of the bold+reset sequence that wraps the line numbers
     let line_number_ascii_seq_len = if line_numbers { 8 } else { 0 };
     let line_number_padding = if line_numbers {
-        minus_core::utils::digits(line_count) + LineNumbers::EXTRA_PADDING + 2
+        LineNumbers::gutter_width(minus_core::utils::digits(line_count))
     } else {
         0
     };

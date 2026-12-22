@@ -548,7 +548,7 @@ impl PagerState {
         let mut selected: Vec<String> = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
         for line_idx in start_line..=end_line {
             let line = *lines.get(line_idx)?;
-            let line_len = visible_chars(line).count();
+            let line_len = screen::visible_chars(line).count();
             let start_col = if line_idx == start_line {
                 self.selection_col_in_line(start, line_idx, line)
                     .min(line_len)
@@ -564,7 +564,7 @@ impl PagerState {
             };
 
             selected.push(
-                visible_chars(line)
+                screen::visible_chars(line)
                     .skip(start_col)
                     .take(end_col.saturating_sub(start_col))
                     .collect(),
@@ -631,7 +631,7 @@ impl PagerState {
 
     const fn line_number_padding(&self) -> usize {
         if self.line_numbers.is_on() {
-            minus_core::utils::digits(self.screen.line_count()) + LineNumbers::EXTRA_PADDING + 2
+            LineNumbers::gutter_width(minus_core::utils::digits(self.screen.line_count()))
         } else {
             0
         }
@@ -681,33 +681,17 @@ impl PagerState {
             return selection.col;
         };
         let row_in_line = selection.absolute_row.saturating_sub(line_start_row);
-        let cols_avail = self.wrapped_cols_available();
-        let wrapped_rows = textwrap::wrap(line, cols_avail.max(1));
-        let preceding_chars = match wrapped_rows.get(row_in_line) {
-            // Borrowed rows are slices of `line`; their offset skips dropped break whitespace.
-            Some(Cow::Borrowed(row)) => {
-                visible_chars(&line[..row.as_ptr() as usize - line.as_ptr() as usize]).count()
-            }
-            // shortcut: owned rows (inserted hyphens) can't be located, so sum visible lengths
-            _ => wrapped_rows
-                .iter()
-                .take(row_in_line)
-                .map(|row| visible_chars(row).count())
-                .sum(),
-        };
-
-        preceding_chars.saturating_add(selection.col)
-    }
-
-    const fn wrapped_cols_available(&self) -> usize {
-        if self.line_numbers.is_on() {
-            let padding = minus_core::utils::digits(self.screen.line_count())
-                + LineNumbers::EXTRA_PADDING
-                + 1;
-            self.cols.saturating_sub(padding + 2)
+        let cols_avail = if self.line_numbers.is_on() {
+            LineNumbers::wrap_cols(
+                self.cols,
+                minus_core::utils::digits(self.screen.line_count()),
+            )
         } else {
             self.cols
-        }
+        };
+        let preceding_chars = screen::wrapped_row_start_chars(line, cols_avail, row_in_line);
+
+        preceding_chars.saturating_add(selection.col)
     }
 
     pub(crate) fn append_str(&mut self, text: &str) -> AppendStyle {
@@ -740,25 +724,6 @@ impl PagerState {
         let total_rows = self.screen.formatted_lines_count();
         AppendStyle::PartialUpdate((total_rows - append_result.rows_formatted, total_rows))
     }
-}
-
-/// Iterate over the characters of `line` that are shown on screen, skipping `\x1b[...` escapes.
-fn visible_chars(line: &str) -> impl Iterator<Item = char> + '_ {
-    let mut chars = line.chars().peekable();
-    std::iter::from_fn(move || {
-        loop {
-            let c = chars.next()?;
-            if c != '\x1b' || chars.peek() != Some(&'[') {
-                return Some(c);
-            }
-            chars.next();
-            for c in chars.by_ref() {
-                if ('\x40'..='\x7e').contains(&c) {
-                    break;
-                }
-            }
-        }
-    })
 }
 
 fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str> {

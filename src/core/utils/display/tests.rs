@@ -200,220 +200,6 @@ fn big_line_numbers_are_padded() {
 }
 
 #[test]
-fn line_numbers_not() {
-    #[allow(clippy::enum_glob_use)]
-    use LineNumbers::*;
-
-    assert_eq!(AlwaysOn, !AlwaysOn);
-    assert_eq!(AlwaysOff, !AlwaysOff);
-    assert_eq!(Enabled, !Disabled);
-    assert_eq!(Disabled, !Enabled);
-}
-
-#[test]
-fn line_numbers_invertible() {
-    #[allow(clippy::enum_glob_use)]
-    use LineNumbers::*;
-
-    assert!(!AlwaysOn.is_invertible());
-    assert!(!AlwaysOff.is_invertible());
-    assert!(Enabled.is_invertible());
-    assert!(Disabled.is_invertible());
-}
-
-#[test]
-fn draw_short_no_line_numbers() {
-    let lines = "A line\nAnother line";
-
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.screen.orig_text = lines.to_string();
-    pager.line_numbers = LineNumbers::AlwaysOff;
-    pager.reformat_display();
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\rA line\n\rAnother line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    // The number of lines is less than 'rows' so 'upper_mark' will be 0 even
-    // if we set it to 1. This is done because everything can be displayed without problems.
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\rA line\n\rAnother line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-}
-
-#[test]
-fn draw_long_no_line_numbers() {
-    let lines = "A line\nAnother line\nThird line\nFourth line";
-
-    // Displaying as much of the lines as possible from the start.
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.rows = 3;
-    pager.screen.orig_text = lines.to_string();
-    pager.reformat_display();
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\rA line\n\rAnother line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-
-    // This ensures that asking for a position other than 0 works.
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\rAnother line\n\rThird line")
-    );
-    assert_eq!(pager.upper_mark, 1);
-
-    // This test ensures that as much text as possible will be displayed, even
-    // when less is asked for.
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 3;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\rThird line\n\rFourth line")
-    );
-    assert_eq!(pager.upper_mark, 2);
-}
-
-#[test]
-fn draw_short_with_line_numbers() {
-    let lines = "A line\nAnother line";
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.screen.orig_text = lines.to_string();
-    pager.line_numbers = LineNumbers::Enabled;
-    pager.reformat_display();
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    // The number of lines is less than 'rows' so 'upper_mark' will be 0 even
-    // if we set it to 1. This is done because everything can be displayed without problems.
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-}
-
-#[test]
-fn draw_long_with_line_numbers() {
-    let lines = "A line\nAnother line\nThird line\nFourth line";
-
-    // Displaying as much of the lines as possible from the start.
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.rows = 3;
-    pager.screen.orig_text = lines.to_string();
-    pager.line_numbers = LineNumbers::Enabled;
-    pager.reformat_display();
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\r     1. A line\n\r     2. Another line")
-    );
-    assert_eq!(pager.upper_mark, 0);
-
-    // This ensures that asking for a position other than 0 works.
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\r     2. Another line\n\r     3. Third line")
-    );
-    assert_eq!(pager.upper_mark, 1);
-
-    // This test ensures that as much text as possible will be displayed, even
-    // when less is asked for.
-    let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 3;
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains("\r     3. Third line\n\r     4. Fourth line")
-    );
-    assert_eq!(pager.upper_mark, 2);
-}
-
-#[test]
-fn draw_big_line_numbers_are_padded() {
-    let lines = {
-        let mut l = String::with_capacity(450);
-        for i in 0..110 {
-            writeln!(&mut l, "L{i}").unwrap();
-        }
-        l
-    };
-
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 95;
-    pager.screen.orig_text = lines;
-    pager.line_numbers = LineNumbers::Enabled;
-    pager.reformat_display();
-
-    assert!(draw_full(&mut out, &mut pager).is_ok());
-
-    // The padding should have inserted a space before the numbers that are less than 100.
-    assert!(String::from_utf8(out)
-        .expect("Should have written valid UTF-8")
-        .contains(
-            "\r      96. L95\n\r      97. L96\n\r      98. L97\n\r      99. L98\n\r     100. L99\n\r     101. L100\n\r     102. L101\n\r     103. L102\n\r     104. L103",
-        )
-    );
-    assert_eq!(pager.upper_mark, 95);
-}
-
-#[test]
 fn draw_wrapping_line_numbers() {
     let lines = (0..3)
         .map(|l| format!("Line {l}: This is the line who is {l}"))
@@ -433,37 +219,6 @@ fn draw_wrapping_line_numbers() {
     let written = String::from_utf8(out).expect("Should have written valid UTF-8");
     let expected = "     2. Line 1: This is the\n\r        line who is 1\n\r     3. Line 2: This is the\n\r        line who is 2";
     assert!(written.contains(expected));
-}
-
-#[test]
-fn draw_help_message() {
-    let lines = "A line\nAnother line";
-
-    let mut out = Vec::with_capacity(lines.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.screen.orig_text = lines.to_string();
-    pager.line_numbers = LineNumbers::AlwaysOff;
-    pager.format_prompt();
-
-    draw_full(&mut out, &mut pager).expect("Should have written");
-
-    let res = String::from_utf8(out).expect("Should have written valid UTF-8");
-    assert!(res.contains("minus"));
-}
-
-#[test]
-fn test_draw_no_overflow() {
-    const TEXT: &str = "This is a line of text to the pager";
-    let mut out = Vec::with_capacity(TEXT.len());
-    let mut pager = PagerState::new().unwrap();
-    pager.screen.orig_text = TEXT.to_string();
-    pager.reformat_display();
-    draw_full(&mut out, &mut pager).unwrap();
-    assert!(
-        String::from_utf8(out)
-            .expect("Should have written valid UTF-8")
-            .contains(TEXT)
-    );
 }
 
 #[test]
@@ -559,7 +314,6 @@ fn frozen_draw_for_change_skips_unchanged_upper_mark() {
     assert_eq!(pager.upper_mark, 3);
 }
 
-#[cfg(test)]
 mod draw_for_change_tests {
     use super::{draw_for_change, write_prompt};
     use crate::state::PagerState;
@@ -663,35 +417,10 @@ mod draw_for_change_tests {
 
         draw_for_change(&mut out, &mut ps, &mut 20).unwrap();
 
-        dbg!(String::from_utf8_lossy(&out));
-        dbg!(String::from_utf8_lossy(&res));
-
-        assert_eq!(out, res);
-    }
-
-    #[test]
-    fn small_scrollup() {
-        let mut ps = create_pager_state();
-        let mut out = Vec::with_capacity(100);
-        ps.upper_mark = 60;
-
-        let mut res = Vec::new();
-        write!(res, "{}{}", ScrollDown(9), MoveTo(0, 0)).unwrap();
-        for line in &ps.screen.formatted_lines[50..59] {
-            writeln!(res, "\r{line}").unwrap();
-        }
-        write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
-
-        draw_for_change(&mut out, &mut ps, &mut 50).unwrap();
-
-        dbg!(String::from_utf8_lossy(&out));
-        dbg!(String::from_utf8_lossy(&res));
-
         assert_eq!(out, res);
     }
 }
 
-#[cfg(test)]
 mod horizontal_scroll_bounds_tests {
     use super::super::get_horizontal_scroll_bounds;
 

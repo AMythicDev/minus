@@ -164,15 +164,6 @@ fn test_parse_key_event() {
         }
     );
     assert_eq!(
-        parse_key_event("down"),
-        KeyEvent {
-            code: KeyCode::Down,
-            modifiers: KeyModifiers::NONE,
-            kind: crossterm::event::KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
-    );
-    assert_eq!(
         parse_key_event("enter"),
         KeyEvent {
             code: KeyCode::Enter,

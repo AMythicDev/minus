@@ -743,19 +743,17 @@ pub(crate) fn fetch_input(
 pub(crate) fn highlight_matches_args<'a, 'b>(
     line: &'a str,
     query: &'b Regex,
-    accurate: bool,
 ) -> HighlightMatchesArgs<'a, 'b> {
     let stripped_str = ANSI_REGEX.replace_all(line, "");
     let is_match = query.is_match(&stripped_str);
     HighlightMatchesArgs {
         line,
         query,
-        accurate,
         is_match,
     }
 }
 
-fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool) -> String {
+fn highlight_line_matches_ansi(line: &str, query: &regex::Regex) -> String {
     let stripped_str = ANSI_REGEX.replace_all(line, "");
 
     // if it doesn't match, don't even try. Just return.
@@ -813,7 +811,7 @@ fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool)
         // its position in the stripped string to the total length of the ansi escapes
         // (both highlighting and the ones from the original string).
         // TODO: Add more docs to this
-        let mut pos = if !accurate && match_count % 2 == 1 {
+        let mut pos = if match_count % 2 == 1 {
             // INFO: Its safe to unwrap here
             matches.get(match_count).unwrap()
                 + NORMAL.len()
@@ -838,24 +836,9 @@ fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool)
     inverted
 }
 
-/// Highlights the search match
-///
-/// The first return value returns the line that has all the search matches highlighted
-/// The second tells whether a search match was actually found
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn highlight_line_matches(
-    line: &str,
-    query: &regex::Regex,
-    accurate: bool,
-) -> (String, bool) {
-    let highlighted = highlight_matches_args(line, query, accurate);
-    (highlighted.to_string(), highlighted.is_match)
-}
-
 pub(crate) struct HighlightMatchesArgs<'a, 'b> {
     line: &'a str,
     query: &'b Regex,
-    accurate: bool,
     is_match: bool,
 }
 
@@ -875,11 +858,7 @@ impl fmt::Display for HighlightMatchesArgs<'_, '_> {
             return f.write_str(&self.line[last..]);
         }
 
-        f.write_str(&highlight_line_matches_ansi(
-            self.line,
-            self.query,
-            self.accurate,
-        ))
+        f.write_str(&highlight_line_matches_ansi(self.line, self.query))
     }
 }
 
@@ -1258,12 +1237,14 @@ mod tests {
 
     #[allow(clippy::trivial_regex)]
     mod highlighting {
-        use std::collections::BTreeSet;
-
-        use crate::PagerState;
-        use crate::search::{INVERT, NORMAL, highlight_line_matches, next_nth_match};
+        use crate::search::{INVERT, NORMAL, highlight_matches_args};
         use crossterm::style::Attribute;
         use regex::Regex;
+
+        fn highlight_line_matches(line: &str, query: &Regex) -> (String, bool) {
+            let h = highlight_matches_args(line, query);
+            (h.to_string(), h.is_match)
+        }
 
         // generic escape code
         const ESC: &str = "\x1b[34m";
@@ -1285,30 +1266,25 @@ eros.",
                     noinverse = Attribute::NoReverse
                 );
 
-                assert_eq!(highlight_line_matches(&line, &pat, false).0, result);
+                assert_eq!(highlight_line_matches(&line, &pat).0, result);
             }
 
             #[test]
             fn no_match() {
                 let orig = "no match";
-                let res = highlight_line_matches(orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(orig, &Regex::new("test").unwrap());
                 assert_eq!(res.0, orig.to_string());
             }
 
             #[test]
             fn single_match_no_esc() {
-                let res =
-                    highlight_line_matches("this is a test", &Regex::new(" a ").unwrap(), false);
+                let res = highlight_line_matches("this is a test", &Regex::new(" a ").unwrap());
                 assert_eq!(res.0, format!("this is{} a {}test", *INVERT, *NORMAL));
             }
 
             #[test]
             fn multi_match_no_esc() {
-                let res = highlight_line_matches(
-                    "test another test",
-                    &Regex::new("test").unwrap(),
-                    false,
-                );
+                let res = highlight_line_matches("test another test", &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("{i}test{n} another {i}test{n}", i = *INVERT, n = *NORMAL)
@@ -1322,7 +1298,6 @@ eros.",
                 let res = highlight_line_matches(
                     &format!("{ESC}color{NONE} and test"),
                     &Regex::new("test").unwrap(),
-                    false,
                 );
                 assert_eq!(
                     res.0,
@@ -1333,7 +1308,7 @@ eros.",
             #[test]
             fn esc_pair_end_in_match() {
                 let orig = format!("this {ESC}is a te{NONE}st");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this {}is a {}test{}{}", ESC, *INVERT, *NORMAL, NONE)
@@ -1343,7 +1318,7 @@ eros.",
             #[test]
             fn esc_pair_start_in_match() {
                 let orig = format!("this is a te{ESC}st again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is a {}test{}{ESC} again{}", *INVERT, *NORMAL, NONE)
@@ -1353,7 +1328,7 @@ eros.",
             #[test]
             fn esc_pair_around_match() {
                 let orig = format!("this is {ESC}a test again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is {}a {}test{} again{}", ESC, *INVERT, *NORMAL, NONE)
@@ -1363,7 +1338,7 @@ eros.",
             #[test]
             fn esc_pair_within_match() {
                 let orig = format!("this is a t{ESC}es{NONE}t again");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is a {}test{}{ESC}{NONE} again", *INVERT, *NORMAL)
@@ -1373,102 +1348,11 @@ eros.",
             #[test]
             fn multi_escape_match() {
                 let orig = format!("this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!(
                         "this {e}is a {i}test{n}{nn} again {e}yeah{nn} {i}test{n}",
-                        e = ESC,
-                        i = *INVERT,
-                        n = *NORMAL,
-                        nn = NONE
-                    )
-                );
-            }
-        }
-        mod accurate {
-            use super::*;
-            #[test]
-            fn correct_ascii_sequence_placement() {
-                let orig = format!(
-                    "{ESC}test{NONE} this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test",
-                );
-
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!(
-                        "{i}{e}test{n}{nn} this {e}is a {i}te{NONE}st{n} again {e}yeah{nn} {i}test{n}",
-                        e = ESC,
-                        i = *INVERT,
-                        n = *NORMAL,
-                        nn = NONE
-                    )
-                );
-            }
-
-            // NOTE: esc_pair means a single pair of ESC and NONE
-            #[test]
-            fn esc_pair_outside_match() {
-                let res = highlight_line_matches(
-                    &format!("{ESC}color{NONE} and test"),
-                    &Regex::new("test").unwrap(),
-                    true,
-                );
-                assert_eq!(
-                    res.0,
-                    format!("{}color{} and {}test{}", ESC, NONE, *INVERT, *NORMAL)
-                );
-            }
-
-            #[test]
-            fn esc_pair_end_in_match() {
-                let orig = format!("this {ESC}is a te{NONE}st");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this {ESC}is a {}te{NONE}st{}", *INVERT, *NORMAL)
-                );
-            }
-
-            #[test]
-            fn esc_pair_start_in_match() {
-                let orig = format!("this is a te{ESC}st again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is a {}te{ESC}st{} again{NONE}", *INVERT, *NORMAL)
-                );
-            }
-
-            #[test]
-            fn esc_pair_around_match() {
-                let orig = format!("this is {ESC}a test again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is {ESC}a {}test{} again{NONE}", *INVERT, *NORMAL)
-                );
-            }
-
-            #[test]
-            fn esc_pair_within_match() {
-                let orig = format!("this is a t{ESC}es{NONE}t again");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is a {}t{ESC}es{NONE}t{} again", *INVERT, *NORMAL)
-                );
-            }
-
-            #[test]
-            fn multi_escape_match() {
-                let orig = format!("this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!(
-                        "this {e}is a {i}te{nn}st{n} again {e}yeah{nn} {i}test{n}",
                         e = ESC,
                         i = *INVERT,
                         n = *NORMAL,
