@@ -211,6 +211,31 @@ impl Default for Screen {
 //
 // [`PagerState::lines`]: crate::state::PagerState::lines
 
+/// Columns a wrapped row of text can use next to the line number gutter, if there is one
+const fn text_cols(line_numbers: bool, len_line_number: usize, cols: usize) -> usize {
+    if line_numbers {
+        LineNumbers::wrap_cols(cols, len_line_number)
+    } else {
+        cols
+    }
+}
+
+/// Whether `line` is known to take exactly one row, so there is no need to wrap it to count rows
+///
+/// A character is never wider than the number of bytes it takes, and escape sequences take no
+/// width at all, so a line with no more bytes than there are columns always fits. A line that
+/// is longer in bytes may still fit, it is just not known without wrapping it.
+pub(crate) fn is_single_row(
+    line: &str,
+    show_line_numbers: LineNumbers,
+    len_line_number: usize,
+    cols: usize,
+    line_wrapping: bool,
+) -> bool {
+    !line_wrapping
+        || line.len() <= text_cols(show_line_numbers.is_on(), len_line_number, cols).max(1)
+}
+
 /// Wrap `line` into display rows. The single place where wrapping happens, so the formatter and
 /// [`wrapped_row_start_chars`] can't disagree.
 fn wrap_line(line: &str, cols: usize) -> Vec<Cow<'_, str>> {
@@ -318,12 +343,10 @@ pub(crate) fn format_line(
 
     // Wrap the line and return an iterator over all the rows
     let enumerated_rows = if line_wrapping {
-        let cols_avail = if line_numbers {
-            LineNumbers::wrap_cols(cols, len_line_number)
-        } else {
-            cols
-        };
-        carry_sgr(wrap_line(line, cols_avail))
+        carry_sgr(wrap_line(
+            line,
+            text_cols(line_numbers, len_line_number, cols),
+        ))
     } else {
         vec![Cow::from(line)]
     }

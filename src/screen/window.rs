@@ -19,9 +19,9 @@ use regex::Regex;
 #[cfg(feature = "search")]
 use std::collections::BTreeSet;
 
-use super::format_line;
 #[cfg(feature = "search")]
 use super::format_search_rows;
+use super::{format_line, is_single_row};
 use crate::{
     LineNumbers,
     minus_core::{self, utils::LinesRowMap},
@@ -70,6 +70,9 @@ impl<'a> RowLayout<'a> {
 impl RowLayout<'_> {
     /// Number of display rows `line` (line number `idx`) occupies
     pub(crate) fn row_span(&self, line: &str, idx: usize) -> usize {
+        if self.is_single_row(line) {
+            return 1;
+        }
         format_line(
             line,
             self.digits(),
@@ -79,6 +82,16 @@ impl RowLayout<'_> {
             self.line_wrapping,
         )
         .count()
+    }
+
+    fn is_single_row(&self, line: &str) -> bool {
+        is_single_row(
+            line,
+            self.line_numbers,
+            self.digits(),
+            self.cols,
+            self.line_wrapping,
+        )
     }
 
     const fn digits(&self) -> usize {
@@ -93,6 +106,16 @@ impl RowLayout<'_> {
         first_row: usize,
         #[cfg(feature = "search")] matches: &mut BTreeSet<usize>,
     ) -> usize {
+        // Without a search term there is nothing to look for in the rows, and a line that fits
+        // is one row. With one, the row's text is needed to see if it matches.
+        #[cfg(feature = "search")]
+        let can_skip = self.search_term.is_none();
+        #[cfg(not(feature = "search"))]
+        let can_skip = true;
+        if can_skip && self.is_single_row(line) {
+            return 1;
+        }
+
         let rows = format_line(
             line,
             self.digits(),

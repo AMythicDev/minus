@@ -136,6 +136,130 @@ mod scan {
         }
     }
 
+    /// Lines that are hard on width calculations: whitespace, tabs, escape sequences, wide and
+    /// combining characters, long words, and random mixtures of those
+    fn awkward_lines() -> Vec<String> {
+        let mut lines: Vec<String> = [
+            "",
+            " ",
+            "     ",
+            "a",
+            "ab",
+            "a b",
+            "  leading",
+            "trailing  ",
+            "\t",
+            "\t\ttabbed\t",
+            "\x1b[31mred\x1b[0m",
+            "\x1b[1;31;4mlong styled text here, with colour\x1b[0m",
+            "日",
+            "日本語日本語日本語",
+            "e\u{301}e\u{301}e\u{301}",
+            "▲▼",
+            "supercalifragilisticexpialidocious",
+            "a few ordinary words in a row",
+            "https://example.com/a/very/long/path/without/spaces/anywhere",
+        ]
+        .map(String::from)
+        .to_vec();
+
+        let pieces = [
+            "a", "bc", " ", "  ", "\t", "word", "日", "▲", "e\u{301}", "\x1b[32m", "\x1b[0m", "-",
+            "/",
+        ];
+        let mut state = 0x1234_5678_u64;
+        for _ in 0..300 {
+            let mut line = String::new();
+            for _ in 0..(state % 12) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                line.push_str(pieces[(state >> 33) as usize % pieces.len()]);
+            }
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(7);
+            lines.push(line);
+        }
+        lines
+    }
+
+    #[test]
+    fn the_single_row_shortcut_never_disagrees_with_wrapping() {
+        use crate::screen::{format_line, is_single_row};
+
+        let mut shortcuts = 0;
+        for line in awkward_lines() {
+            for cols in [0, 1, 2, 3, 4, 5, 8, 13, 40, 80] {
+                for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
+                    for digits in [1_usize, 4, 7] {
+                        let wrapped =
+                            format_line(&line, digits, 0, line_numbers, cols, true).count();
+                        if is_single_row(&line, line_numbers, digits, cols, true) {
+                            shortcuts += 1;
+                            assert_eq!(wrapped, 1, "{line:?} at {cols} cols, {digits} digits");
+                        }
+
+                        // What the scan and the lookups use gives the same count either way
+                        let layout = RowLayout::new(
+                            line_numbers,
+                            cols,
+                            true,
+                            10_usize.pow(u32::try_from(digits).unwrap() - 1),
+                            #[cfg(feature = "search")]
+                            None,
+                        );
+                        assert_eq!(
+                            layout.row_span(&line, 0),
+                            wrapped,
+                            "{line:?} at {cols} cols"
+                        );
+                    }
+                }
+            }
+        }
+        // The shortcut is really taken for plenty of lines, so this test isn't vacuous
+        assert!(shortcuts > 2_000, "{shortcuts}");
+
+        // Without wrapping every line is one row, however long
+        assert!(is_single_row(
+            &"x".repeat(500),
+            LineNumbers::Disabled,
+            1,
+            5,
+            false
+        ));
+    }
+
+    #[test]
+    fn scanning_with_the_shortcut_counts_the_rows_wrapping_gives() {
+        use crate::screen::format_line;
+
+        let lines = awkward_lines();
+        let source = InMemorySource::from(lines.join("\n").as_str());
+        for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
+            for cols in [6, 20, 80] {
+                let layout = RowLayout::new(
+                    line_numbers,
+                    cols,
+                    true,
+                    source.line_count(),
+                    #[cfg(feature = "search")]
+                    None,
+                );
+                let (map, stats) = full_scan(&source, &layout);
+
+                let digits = crate::minus_core::utils::digits(source.line_count());
+                let mut row = 0;
+                for (idx, line) in lines.iter().enumerate() {
+                    assert_eq!(map.row_of_line(&source, &layout, idx), Some(row));
+                    row += format_line(line, digits, idx, line_numbers, cols, true).count();
+                }
+                assert_eq!(stats.row_count, row, "{cols} cols");
+            }
+        }
+    }
+
     /// Text with far more lines than one checkpoint stride, wrapping to 1 to 4 rows
     fn long_text(lines: usize) -> String {
         let mut text = String::new();
