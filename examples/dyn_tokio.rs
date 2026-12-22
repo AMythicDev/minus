@@ -1,16 +1,20 @@
 use minus::error::MinusError;
-use std::fmt::Write;
-use std::time::Duration;
+use minus::source::InMemorySource;
+use parking_lot::Mutex;
+use std::{sync::Arc, time::Duration};
 use tokio::{join, task::spawn_blocking, time::sleep};
 
 #[tokio::main]
 async fn main() -> Result<(), MinusError> {
-    let mut output = minus::Pager::new();
-    let output2 = output.clone();
+    // The shared source: the app feeds it, minus reads it
+    let source = Arc::new(Mutex::new(InMemorySource::new()));
 
-    let increment = async {
+    let output = minus::Pager::new();
+    output.set_data_source(source.clone())?;
+    let output2 = output.clone();
+    let increment = async move {
         for i in 0..=100_u32 {
-            writeln!(output, "{}", i)?;
+            source.lock().append(&format!("{i}\n"));
             sleep(Duration::from_millis(100)).await;
         }
         Result::<_, MinusError>::Ok(())

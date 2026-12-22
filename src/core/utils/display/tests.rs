@@ -65,7 +65,9 @@ fn long_no_line_numbers() {
 
     // This ensures that asking for a position other than 0 works.
     let mut out = Vec::with_capacity(lines.len());
-    pager.data_source = Box::new(InMemorySource::from("Another line\nThird line\nFourth line\nFifth line\n"));
+    pager.data_source = Box::new(InMemorySource::from(
+        "Another line\nThird line\nFourth line\nFifth line\n",
+    ));
     pager.upper_mark = 1;
     pager.reformat_display();
 
@@ -281,7 +283,7 @@ fn frozen_wrapped_logical_lines_stay_together() {
     let mut pager = PagerState::new().unwrap();
     pager.rows = 8;
     pager.cols = 5;
-    pager.screen.orig_text = "abcdefghij\nk\nl\nm\n".to_string();
+    pager.data_source = Box::new(InMemorySource::from("abcdefghij\nk\nl\nm\n"));
     pager.reformat_display();
     pager.frozen_lines = 1;
     assert_eq!(pager.frozen_rows(), 2);

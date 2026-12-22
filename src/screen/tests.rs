@@ -1,37 +1,35 @@
 mod unterminated {
     use crate::screen::{FormatOpts, Rows, format_text_block};
 
-    const fn get_append_opts_template(text: &'_ str) -> FormatOpts<'_, Rows> {
+    const fn get_format_opts_template(text: &'_ str) -> FormatOpts<'_, Rows> {
         FormatOpts {
             buffer: Vec::new(),
             text,
-            attachment: None,
             #[cfg(feature = "search")]
             search_term: None,
             lines_count: 0,
             formatted_lines_count: 0,
             cols: 80,
             line_numbers: crate::LineNumbers::Disabled,
-            prev_unterminated: 0,
             line_wrapping: true,
         }
     }
 
     #[test]
     fn test_single_no_endline() {
-        let append_style = format_text_block(get_append_opts_template("This is a line"));
+        let append_style = format_text_block(get_format_opts_template("This is a line"));
         assert_eq!(1, append_style.num_unterminated);
     }
 
     #[test]
     fn test_single_endline() {
-        let append_style = format_text_block(get_append_opts_template("This is a line\n"));
+        let append_style = format_text_block(get_format_opts_template("This is a line\n"));
         assert_eq!(0, append_style.num_unterminated);
     }
 
     #[test]
     fn test_single_multi_newline() {
-        let append_style = format_text_block(get_append_opts_template(
+        let append_style = format_text_block(get_format_opts_template(
             "This is a line\nThis is another line\nThis is third line",
         ));
         assert_eq!(1, append_style.num_unterminated);
@@ -39,7 +37,7 @@ mod unterminated {
 
     #[test]
     fn test_single_line_wrapping() {
-        let mut fs = get_append_opts_template("This is a quite lengthy line");
+        let mut fs = get_format_opts_template("This is a quite lengthy line");
         fs.cols = 20;
         let append_style = format_text_block(fs);
         assert_eq!(2, append_style.num_unterminated);
@@ -47,7 +45,7 @@ mod unterminated {
 
     #[test]
     fn test_single_endline_wrapping() {
-        let mut fs = get_append_opts_template(
+        let mut fs = get_format_opts_template(
             "This is a quite lengthy line\nIt has three lines\nThis is
 third line\n",
         );
@@ -55,77 +53,92 @@ third line\n",
         let append_style = format_text_block(fs);
         assert_eq!(0, append_style.num_unterminated);
     }
+}
 
-    #[test]
-    fn test_multi_endline() {
-        let append_style = format_text_block(get_append_opts_template("This is a line. "));
-        assert_eq!(1, append_style.num_unterminated);
+mod source_appends {
+    use crate::source::InMemorySource;
+    use crate::state::PagerState;
 
-        let mut fs = get_append_opts_template("This is another line\n");
-        fs.prev_unterminated = append_style.num_unterminated;
-        fs.attachment = Some("This is a line. ");
-
-        let append_style = format_text_block(fs);
-        assert_eq!(0, append_style.num_unterminated);
+    fn state_with_source(cols: usize, chunks: &[&str]) -> PagerState {
+        // Appends merge into an unterminated last line inside the source, mimicking a dynamic
+        // feed. The full reformat then tracks the unterminated rows like the old append path.
+        let mut source = InMemorySource::new();
+        for chunk in chunks {
+            source.append(chunk);
+        }
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = cols;
+        ps.data_source = Box::new(source);
+        ps.reformat_display();
+        ps
     }
 
     #[test]
-    fn test_multi_wrapping() {
-        let mut fs = get_append_opts_template("This is a line. This is second line. ");
-        fs.cols = 20;
-        let append_style = format_text_block(fs);
-        assert_eq!(2, append_style.num_unterminated);
-
-        let mut fs = get_append_opts_template("This is another line\n");
-        fs.cols = 20;
-        fs.prev_unterminated = append_style.num_unterminated;
-        fs.attachment = Some("This is a line. This is second line");
-
-        let append_style = format_text_block(fs);
-        assert_eq!(0, append_style.num_unterminated);
+    fn merged_appends_track_unterminated() {
+        let ps = state_with_source(80, &["This is a line. ", "This is another line"]);
+        assert_eq!(1, ps.screen.unterminated);
     }
 
     #[test]
-    fn test_multi_wrapping_last_continued() {
-        let mut fs = get_append_opts_template("This is a line.\nThis is second line. ");
-        fs.cols = 20;
-        let append_style = format_text_block(fs);
-        assert_eq!(1, append_style.num_unterminated);
-
-        let mut fs = get_append_opts_template("This is third line.");
-        fs.cols = 20;
-        fs.prev_unterminated = append_style.num_unterminated;
-        fs.attachment = Some("This is second line. ");
-        fs.lines_count = 1;
-        fs.formatted_lines_count = 2;
-
-        let append_style = format_text_block(fs);
-
-        assert_eq!(2, append_style.num_unterminated);
+    fn merged_appends_terminated_by_newline() {
+        let ps = state_with_source(80, &["This is a line. ", "This is another line\n"]);
+        assert_eq!(0, ps.screen.unterminated);
     }
 
     #[test]
-    fn test_multi_wrapping_additive() {
-        let mut fs = get_append_opts_template("This is a line. ");
-        fs.cols = 20;
-        let append_style = format_text_block(fs);
-        assert_eq!(1, append_style.num_unterminated);
+    fn clean_appends_are_not_unterminated() {
+        let ps = state_with_source(80, &["This is a line\n", "This is another line\n"]);
+        assert_eq!(0, ps.screen.unterminated);
+    }
 
-        let mut fs = get_append_opts_template("This is second line. ");
-        fs.cols = 20;
-        fs.prev_unterminated = append_style.num_unterminated;
-        fs.attachment = Some("This is a line. ");
+    #[test]
+    fn wrapped_merge_terminated() {
+        let ps = state_with_source(
+            20,
+            &[
+                "This is a line. This is second line. ",
+                "This is another line\n",
+            ],
+        );
+        assert_eq!(0, ps.screen.unterminated);
+    }
 
-        let append_style = format_text_block(fs);
-        assert_eq!(2, append_style.num_unterminated);
+    #[test]
+    fn wrapped_merge_unterminated() {
+        let ps = state_with_source(
+            20,
+            &[
+                "This is a line. This is second line. ",
+                "This is third line",
+            ],
+        );
+        assert_eq!(3, ps.screen.unterminated);
+    }
 
-        let mut fs = get_append_opts_template("This is third line");
-        fs.cols = 20;
-        fs.prev_unterminated = append_style.num_unterminated;
-        fs.attachment = Some("This is a line. This is second line. ");
-        let append_style = format_text_block(fs);
+    #[test]
+    fn wrapped_merge_after_clean_first_line() {
+        let ps = state_with_source(
+            20,
+            &[
+                "This is a line.\n",
+                "This is second line. ",
+                "This is third line.",
+            ],
+        );
+        assert_eq!(2, ps.screen.unterminated);
+    }
 
-        assert_eq!(3, append_style.num_unterminated);
+    #[test]
+    fn wrapped_additive_appends() {
+        let ps = state_with_source(
+            20,
+            &[
+                "This is a line. ",
+                "This is second line. ",
+                "This is third line",
+            ],
+        );
+        assert_eq!(3, ps.screen.unterminated);
     }
 }
 

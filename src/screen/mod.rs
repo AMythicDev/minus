@@ -4,6 +4,7 @@
 use crate::{
     LineNumbers,
     minus_core::{self, utils::LinesRowMap},
+    source::DataSource,
 };
 #[cfg(feature = "search")]
 use regex::Regex;
@@ -20,7 +21,6 @@ pub type Row = String;
 pub type Rows = Vec<String>;
 pub type Line<'a> = &'a str;
 pub type TextBlock<'a> = &'a str;
-pub type OwnedTextBlock = String;
 
 pub(crate) struct FormattedRow<'a> {
     pub(crate) row: Cow<'a, str>,
@@ -104,7 +104,6 @@ impl fmt::Display for SearchFormattedRow<'_, '_> {
 /// behind the scenes
 #[derive(Clone, Debug)]
 pub struct Screen {
-    pub(crate) orig_text: OwnedTextBlock,
     pub(crate) formatted_lines: Rows,
     pub(crate) line_count: usize,
     pub(crate) max_line_length: usize,
@@ -112,6 +111,10 @@ pub struct Screen {
     /// Keeps track of the number of lines at the last of [`Self::formatted_lines`] which are not
     /// terminated by a newline
     pub(crate) unterminated: usize,
+    /// Raw content of the source's last line as of the last formatting, when that line was
+    /// unterminated. The diff check compares this against the source to detect appends that
+    /// merge into the open tail without a line-count change.
+    pub(crate) tail_line: Option<String>,
     /// Whether to Line wrap lines
     ///
     /// Its negation gives the state of whether horizontal scrolling is allowed.
@@ -137,83 +140,17 @@ impl Screen {
     pub const fn get_max_line_length(&self) -> usize {
         self.max_line_length
     }
-
-    /// Insert the text into the []
-    pub(crate) fn push_screen_buf(
-        &mut self,
-        text: TextBlock,
-        line_numbers: LineNumbers,
-        cols: u16,
-        #[cfg(feature = "search")] search_term: Option<&Regex>,
-    ) -> FormatResult {
-        // If the last line of self.screen.orig_text is not terminated by than the first line of
-        // the incoming text is part of that line so we also need to take care of that.
-        //
-        // Appropriately in that case we set the last lne of self.screen.orig_text as attachment
-        // text for the FormatOpts.
-        let clean_append = self.orig_text.ends_with('\n') || self.orig_text.is_empty();
-        // We check if number of digits in current line count change during this text push.
-        let old_lc = self.line_count();
-
-        let formatted_lines_count = self.formatted_lines.len();
-
-        // Conditionally appends to [`self.formatted_lines`] or changes the last unterminated rows of
-        // [`self.formatted_lines`]
-        //
-        // `num_unterminated` is the current number of lines returned by [`self.make_append_str`]
-        // that should be truncated from [`self.formatted_lines`] to update the last line
-        self.formatted_lines
-            .truncate(self.formatted_lines.len() - self.unterminated);
-
-        let append_props = {
-            let attachment = if clean_append {
-                None
-            } else {
-                self.orig_text.lines().last()
-            };
-
-            let append_opts = FormatOpts {
-                buffer: &mut self.formatted_lines,
-                text,
-                attachment,
-                line_numbers,
-                formatted_lines_count,
-                lines_count: old_lc,
-                prev_unterminated: self.unterminated,
-                cols: cols.into(),
-                line_wrapping: self.line_wrapping,
-                #[cfg(feature = "search")]
-                search_term,
-            };
-            format_text_block(append_opts)
-        };
-        self.orig_text.push_str(text);
-
-        let (num_unterminated, lines_formatted, max_line_length) = (
-            append_props.num_unterminated,
-            append_props.lines_formatted,
-            append_props.max_line_length,
-        );
-
-        self.line_count = old_lc + lines_formatted.saturating_sub(usize::from(!clean_append));
-        if max_line_length > self.max_line_length {
-            self.max_line_length = max_line_length;
-        }
-
-        self.unterminated = num_unterminated;
-        append_props
-    }
 }
 
 impl Default for Screen {
     fn default() -> Self {
         Self {
             line_wrapping: true,
-            orig_text: String::with_capacity(100 * 1024),
             formatted_lines: Vec::with_capacity(1024),
             line_count: 0,
             max_line_length: 0,
             unterminated: 0,
+            tail_line: None,
         }
     }
 }
@@ -324,24 +261,17 @@ where
 {
     /// Buffer to insert the text into
     pub buffer: B,
-    /// Contains the incoming text data
+    /// The full text to format, exactly as the source holds it
     pub text: TextBlock<'a>,
-    /// This is Some when the last line inside minus's present data is unterminated. It contains the
-    /// last line to be attached to the the incoming text
-    pub attachment: Option<TextBlock<'a>>,
     /// Status of line numbers
     pub line_numbers: LineNumbers,
-    /// This is equal to the number of lines in [`Screen::orig_text`]. This basically tells what
-    /// line number the upcoming line will hold.
+    /// The number of lines already formatted before `text`. For a full reformat this is 0.
     pub lines_count: usize,
     /// This is equal to the number of lines in [`Screen::formatted_lines`]. This is used to
     /// calculate the search index of the rows of the line.
     pub formatted_lines_count: usize,
     /// Actual number of columns available for displaying
     pub cols: usize,
-    /// Number of lines that are previously unterminated. It is only relevant when there is
-    /// `attachment` text otherwise it should be 0.
-    pub prev_unterminated: usize,
     /// Search term if a search is active
     #[cfg(feature = "search")]
     pub search_term: Option<&'a regex::Regex>,
@@ -359,8 +289,6 @@ where
 pub(crate) struct FormatResult {
     // **Tracking variables**
     //
-    /// Number of lines that have been formatted from `text`.
-    pub lines_formatted: usize,
     /// Number of rows that have been formatted from `text`.
     pub rows_formatted: usize,
     /// Number of rows that are unterminated
@@ -372,7 +300,6 @@ pub(crate) struct FormatResult {
     pub lines_to_row_map: LinesRowMap,
     /// The length of longest line encountered in the formatted text block
     pub max_line_length: usize,
-    pub clean_append: bool,
 }
 
 /// Makes the text that will be displayed.
@@ -393,9 +320,6 @@ where
     //   After a line has been formatted using the `formatted_line()` function, calling `.len()` on
     //   the returned vector will give the number of rows that it would span on the terminal.
     //   For less confusion, we call this *row span of that line*.
-    // * The first line can have an attachment, in the sense that it can be part of the last line of the
-    //   already present text. In that case the FrmatResult::attachment will hold a `Some(...)`
-    //   value. `clean_append` keeps track of this: it will be false if an attachment is available.
     // * Formatting of the lines between the first line and last line ie. *middle lines*, is actually
     //   rather simple: we simply format them
     // * The last is also similar to the middle lines except for one exception:-
@@ -409,38 +333,16 @@ where
     //   either documented in their respective section or self-understanable so not discussed here.
     //
     // Now the good stuff...
-    // * First, if there's an attachment, we merge it with the actual text to be formatted
-    //   and tweak certain parameters (see below)
-    // * Then  we split the entire text block into two parts: rest_lines and last_line.
+    // * We split the entire text block into two parts: rest_lines and last_line.
     // * Next we format the rest_lines, and all update the tracking variables.
     // * Next we format the last line and keep it separate to calculate unterminated.
     // * If there's exactly one line to format, it will automatically behave as last_line and there
     //   will be no rest_lines.
     // * After all the formatting is done, we return the format results.
 
-    // Compute the text to be format and set clean_append
-    let to_format = if let Some(attached_text) = opts.attachment {
-        // Tweak certain parameters if we are joining the last line of already present text with the first line of
-        // incoming text.
-        //
-        // First reduce line count by 1 if, because the first line of the incoming text should have the same line
-        // number as the last line. Hence all subsequent lines must get a line number less than expected.
-        //
-        // Next subtract the number of rows that the last line occupied from formatted_lines_count since it is
-        // also getting reformatted. This can be easily accomplished by taking help of [`PagerState::unterminated`]
-        // which we get in opts.prev_unterminated.
-        opts.lines_count = opts.lines_count.saturating_sub(1);
-        opts.formatted_lines_count = opts
-            .formatted_lines_count
-            .saturating_sub(opts.prev_unterminated);
-        let mut s = String::with_capacity(opts.text.len() + attached_text.len());
-        s.push_str(attached_text);
-        s.push_str(opts.text);
-
-        s
-    } else {
-        opts.text.to_string()
-    };
+    // Merging appends into the last line is the source's job, so the text arrives already
+    // merged and this function only formats it.
+    let to_format = opts.text.to_string();
 
     let lines = to_format
         .lines()
@@ -450,14 +352,12 @@ where
     let to_format_size = lines.len();
 
     let mut fr = FormatResult {
-        lines_formatted: to_format_size,
         rows_formatted: 0,
-        num_unterminated: opts.prev_unterminated,
+        num_unterminated: 0,
         #[cfg(feature = "search")]
         append_search_idx: BTreeSet::new(),
         lines_to_row_map: LinesRowMap::new(),
         max_line_length: 0,
-        clean_append: opts.attachment.is_none(),
     };
 
     let line_number_digits = minus_core::utils::digits(opts.lines_count + to_format_size);
@@ -473,7 +373,7 @@ where
 
     let (last_idx, last_line_text) = lines.last().copied().unwrap();
     for (idx, line) in lines.iter().take(lines.len().saturating_sub(1)) {
-        fr.lines_to_row_map.insert(formatted_row_count, true);
+        fr.lines_to_row_map.insert(formatted_row_count);
         fr.max_line_length = fr.max_line_length.max(line.len());
 
         let rows = format_line(
@@ -517,7 +417,7 @@ where
 
     let last_line_rows = last_line.size_hint().1.unwrap();
 
-    fr.lines_to_row_map.insert(formatted_row_count, true);
+    fr.lines_to_row_map.insert(formatted_row_count);
     fr.max_line_length = fr.max_line_length.max(last_line_text.len());
 
     #[cfg(feature = "search")]
@@ -679,10 +579,10 @@ pub(crate) fn format_line(
 }
 
 #[cfg(feature = "search")]
-pub(crate) fn format_search_rows<'a>(
-    rows: impl Iterator<Item = FormattedRow<'a>> + 'a,
+pub(crate) fn format_search_rows<'a: 'b, 'b>(
+    rows: impl Iterator<Item = FormattedRow<'b>> + 'b,
     search_term: Option<&'a Regex>,
-) -> impl Iterator<Item = (SearchFormattedRow<'a, 'a>, bool)> + 'a {
+) -> impl Iterator<Item = (SearchFormattedRow<'b, 'a>, bool)> + 'b {
     rows.map(move |row| {
         let is_match = search_term.is_some_and(|st| st.is_match(row.raw_row()));
         (
@@ -734,23 +634,37 @@ where
     row_count
 }
 
+/// Formats every line of `source` into `buffer`
 pub(crate) fn format_lines_into(
     buffer: &mut Rows,
-    text: &String,
+    source: &dyn DataSource,
     line_numbers: LineNumbers,
     cols: usize,
     line_wrapping: bool,
     #[cfg(feature = "search")] search_term: Option<&regex::Regex>,
 ) -> FormatResult {
+    // Rebuild the text the source holds: every line except the last is followed by a newline,
+    // while the last one's terminator follows [`DataSource::last_line_terminated`]. Feeding the
+    // result to [`format_text_block`] keeps its unterminated tracking intact. The source itself
+    // owns merging appends into the last line, so no attachment logic is needed here.
+    let count = source.line_count();
+    let mut text = String::new();
+    for idx in 0..count {
+        if let Some(line) = source.line(idx) {
+            text.push_str(&line);
+        }
+        if idx + 1 < count || source.last_line_terminated() {
+            text.push('\n');
+        }
+    }
+
     let mut reusable_rows = ReusableRows::new(buffer);
     let format_opts = FormatOpts {
         buffer: &mut reusable_rows,
-        text,
-        attachment: None,
+        text: &text,
         line_numbers,
         formatted_lines_count: 0,
         lines_count: 0,
-        prev_unterminated: 0,
         cols,
         #[cfg(feature = "search")]
         search_term,

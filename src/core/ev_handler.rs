@@ -450,7 +450,10 @@ fn apply_search_query(
 mod tests {
     use super::super::commands::{Command, IoCommand};
     use super::handle_event;
-    use crate::{PagerState, input::InputEvent, minus_core::CommandQueue, source::InMemorySource, state::Selection};
+    use crate::{
+        PagerState, input::InputEvent, minus_core::CommandQueue, source::InMemorySource,
+        state::Selection,
+    };
     use std::fmt::Write;
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -539,11 +542,12 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert!(ps.help_state.is_some());
-        assert!(ps
-            .screen
-            .formatted_lines
-            .iter()
-            .any(|row| row.contains("COMMAND SUMMARY")));
+        assert!(
+            ps.screen
+                .formatted_lines
+                .iter()
+                .any(|row| row.contains("COMMAND SUMMARY"))
+        );
         assert!(ps.prompt.contains("HELP"));
 
         // Pressing help again toggles it off and restores original text
@@ -726,10 +730,13 @@ mod tests {
     fn update_selection_respects_frozen_header() {
         let mut ps = PagerState::new().unwrap();
         ps.rows = 5;
-        ps.screen.orig_text = (0..10).fold(String::new(), |mut text, i| {
-            let _ = writeln!(text, "line {i}");
-            text
-        });
+        ps.data_source = Box::new((0..10).fold(
+            crate::source::InMemorySource::new(),
+            |mut text, i| {
+                let _ = writeln!(text, "line {i}");
+                text
+            },
+        ));
         ps.reformat_display();
         ps.frozen_lines = 2;
         ps.upper_mark = 3;
@@ -813,10 +820,13 @@ mod tests {
     fn move_to_next_match_respects_frozen_layout() {
         let mut ps = PagerState::new().unwrap();
         ps.rows = 5;
-        ps.screen.orig_text = (0..10).fold(String::new(), |mut text, i| {
-            let _ = writeln!(text, "line {i}");
-            text
-        });
+        ps.data_source = Box::new((0..10).fold(
+            crate::source::InMemorySource::new(),
+            |mut text, i| {
+                let _ = writeln!(text, "line {i}");
+                text
+            },
+        ));
         ps.reformat_display();
         ps.frozen_lines = 2;
         ps.upper_mark = 0;
@@ -877,7 +887,7 @@ mod tests {
         let mut ps = PagerState::new().unwrap();
         let mut command_queue = CommandQueue::new_zero();
         handle_event(
-            Command::AppendData("alpha\nbeta\ngamma\n".to_string()),
+            Command::SetDataSource(Box::new(InMemorySource::from("alpha\nbeta\ngamma\n"))),
             &mut ps,
             &mut command_queue,
             &Arc::new(AtomicBool::new(false)),
@@ -908,7 +918,7 @@ mod tests {
         let mut ps = PagerState::new().unwrap();
         let mut command_queue = CommandQueue::new_zero();
         handle_event(
-            Command::AppendData("alpha\nbeta\ngamma\n".to_string()),
+            Command::SetDataSource(Box::new(InMemorySource::from("alpha\nbeta\ngamma\n"))),
             &mut ps,
             &mut command_queue,
             &Arc::new(AtomicBool::new(false)),

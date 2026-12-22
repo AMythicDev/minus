@@ -1,37 +1,44 @@
-// Test the implementation of std::fmt::Write on Pager
-mod fmt_write {
-    use crate::{Pager, minus_core::commands::Command};
-    use std::fmt::Write;
+mod source_reformat {
+    use crate::source::InMemorySource;
+    use crate::state::PagerState;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
 
-    #[test]
-    fn pager_writeln() {
-        const TEST: &str = "This is a line";
-        let mut pager = Pager::new();
-        writeln!(pager, "{TEST}").unwrap();
-        assert_eq!(
-            Command::AppendData(TEST.to_string()),
-            pager.rx.try_recv().unwrap()
-        );
-        assert_eq!(
-            Command::AppendData("\n".to_string()),
-            pager.rx.try_recv().unwrap()
-        );
+    fn source_from_chunks(chunks: &[&str]) -> InMemorySource {
+        let mut source = InMemorySource::new();
+        for chunk in chunks {
+            source.append(chunk);
+        }
+        source
     }
 
     #[test]
-    fn test_write() {
-        const TEST: &str = "This is a line";
-        let mut pager = Pager::new();
-        write!(pager, "{TEST}").unwrap();
+    fn sequential_appends_merge_into_one_line() {
+        const TEXT1: &str = "This is a line.";
+        const TEXT2: &str = " This is a follow up line";
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(source_from_chunks(&[TEXT1, TEXT2]));
+        ps.reformat_display();
+        assert_eq!(ps.screen.formatted_lines, vec![format!("{TEXT1}{TEXT2}")]);
+    }
+
+    #[test]
+    fn sequential_terminated_lines() {
+        const TEXT1: &str = "This is a line.";
+        const TEXT2: &str = " This is a follow up line";
+
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(source_from_chunks(&[
+            &format!("{TEXT1}\n"),
+            &format!("{TEXT2}\n"),
+        ]));
+        ps.reformat_display();
+
         assert_eq!(
-            Command::AppendData(TEST.to_string()),
-            pager.rx.try_recv().unwrap()
+            ps.screen.formatted_lines,
+            vec![TEXT1.to_string(), TEXT2.to_string()]
         );
     }
-}
-
-mod pager_append_str {
-    use crate::PagerState;
 
     #[test]
     fn crlf_write() {
@@ -43,10 +50,8 @@ mod pager_append_str {
         ];
 
         let mut ps = PagerState::new().unwrap();
-
-        for line in LINES {
-            ps.append_str(line);
-        }
+        ps.data_source = Box::new(source_from_chunks(&LINES));
+        ps.reformat_display();
 
         assert_eq!(
             ps.screen.formatted_lines,
@@ -68,10 +73,8 @@ mod pager_append_str {
         ];
 
         let mut ps = PagerState::new().unwrap();
-
-        for line in LINES {
-            ps.append_str(line);
-        }
+        ps.data_source = Box::new(source_from_chunks(&LINES));
+        ps.reformat_display();
 
         assert_eq!(
             ps.screen.formatted_lines,
@@ -83,7 +86,7 @@ mod pager_append_str {
     }
 
     #[test]
-    fn appendstr_with_newlines() {
+    fn appends_with_newlines_wrap() {
         const LINES: [&str; 3] = [
             "this is a normal line with no newline",
             "this is an appended line with a newline\n",
@@ -91,12 +94,10 @@ mod pager_append_str {
         ];
 
         let mut ps = PagerState::new().unwrap();
-        // For the purpose of testing wrapping while appending strs
+        // For the purpose of testing wrapping while formatting appended strs
         ps.cols = 15;
-
-        for line in LINES {
-            ps.append_str(line);
-        }
+        ps.data_source = Box::new(source_from_chunks(&LINES));
+        ps.reformat_display();
 
         assert_eq!(
             ps.screen.formatted_lines,
@@ -115,7 +116,7 @@ mod pager_append_str {
     }
 
     #[test]
-    fn incremental_append() {
+    fn incremental_appends_with_reformat() {
         const LINES: [&str; 4] = [
             "this is a line",
             " and this is another",
@@ -124,30 +125,29 @@ mod pager_append_str {
         ];
 
         let mut ps = PagerState::new().unwrap();
+        let source = Arc::new(Mutex::new(source_from_chunks(&[LINES[0]])));
+        ps.data_source = Box::new(source.clone());
 
-        ps.append_str(LINES[0]);
-
-        assert_eq!(ps.screen.orig_text, LINES[0].to_owned());
+        ps.reformat_display();
         assert_eq!(ps.screen.formatted_lines, vec![LINES[0].to_owned()]);
 
-        ps.append_str(LINES[1]);
+        source.lock().append(LINES[1]);
+        ps.reformat_display();
 
         let line = LINES[..2].join("");
-        assert_eq!(ps.screen.orig_text, line);
         assert_eq!(ps.screen.formatted_lines, vec![line]);
 
-        ps.append_str(LINES[2]);
+        source.lock().append(LINES[2]);
+        ps.reformat_display();
 
         let mut line = LINES[..3].join("");
-        assert_eq!(ps.screen.orig_text, line);
-
         line.pop();
         assert_eq!(ps.screen.formatted_lines, vec![line]);
 
-        ps.append_str(LINES[3]);
+        source.lock().append(LINES[3]);
+        ps.reformat_display();
 
         let joined = LINES.join("");
-        assert_eq!(ps.screen.orig_text, joined);
         assert_eq!(
             ps.screen.formatted_lines,
             joined
@@ -162,21 +162,9 @@ mod pager_append_str {
         const TEST: &str = "This\n\n\nhas many\n newlines\n";
 
         let mut ps = PagerState::new().unwrap();
-
-        ps.append_str(TEST);
-
-        assert_eq!(ps.screen.orig_text, TEST.to_owned());
-        assert_eq!(
-            ps.screen.formatted_lines,
-            TEST.lines()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-        );
-
-        ps.screen.orig_text = TEST.to_string();
+        ps.data_source = Box::new(InMemorySource::from(TEST));
         ps.reformat_display();
 
-        assert_eq!(ps.screen.orig_text, TEST.to_owned());
         assert_eq!(
             ps.screen.formatted_lines,
             TEST.lines()
@@ -207,27 +195,20 @@ fn exit_callback() {
 
 mod emit_events {
     // Check functions emit correct events on function calls
-    use crate::{LineNumbers, Pager, minus_core::commands::Command};
+    use crate::{LineNumbers, Pager, minus_core::commands::Command, source::InMemorySource};
 
     const TEST_STR: &str = "This is sample text";
-    #[test]
-    fn set_text() {
-        let pager = Pager::new();
-        pager.set_text(TEST_STR).unwrap();
-        assert_eq!(
-            Command::SetData(TEST_STR.to_string()),
-            pager.rx.try_recv().unwrap()
-        );
-    }
 
     #[test]
-    fn push_str() {
+    fn set_data_source() {
         let pager = Pager::new();
-        pager.push_str(TEST_STR).unwrap();
-        assert_eq!(
-            Command::AppendData(TEST_STR.to_string()),
-            pager.rx.try_recv().unwrap()
-        );
+        pager
+            .set_data_source(InMemorySource::from(TEST_STR))
+            .unwrap();
+        assert!(matches!(
+            pager.rx.try_recv().unwrap(),
+            Command::SetDataSource(_)
+        ));
     }
 
     #[test]
@@ -330,7 +311,7 @@ mod selection_copy {
     fn copy(text: &str, cols: usize, a: (usize, usize), b: (usize, usize)) -> String {
         let mut ps = PagerState::new().unwrap();
         ps.cols = cols;
-        ps.screen.orig_text = text.to_string();
+        ps.data_source = Box::new(crate::source::InMemorySource::from(text));
         ps.reformat_display();
         ps.selection_anchor = Some(Selection {
             absolute_row: a.0,
@@ -373,7 +354,9 @@ mod selection_copy {
         let mut ps = PagerState::new().unwrap();
         ps.cols = 20;
         ps.line_numbers = crate::LineNumbers::AlwaysOn;
-        ps.screen.orig_text = "aaaaaaaaa bbbbbbbbb ccccccccc\n".to_string();
+        ps.data_source = Box::new(crate::source::InMemorySource::from(
+            "aaaaaaaaa bbbbbbbbb ccccccccc\n",
+        ));
         ps.reformat_display();
         let rows = ps.screen.formatted_lines.len();
         assert!(

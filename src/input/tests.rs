@@ -184,11 +184,14 @@ fn test_kb_nav() {
 fn test_kb_nav_content_rows_with_frozen_header() {
     let mut pager = PagerState::new().unwrap();
     pager.rows = 10;
-    pager.screen.orig_text = (0..30).fold(String::new(), |mut text, i| {
-        use std::fmt::Write as _;
-        let _ = writeln!(text, "line {i}");
-        text
-    });
+    pager.data_source = Box::new((0..30).fold(
+        crate::source::InMemorySource::new(),
+        |mut text, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "line {i}");
+            text
+        },
+    ));
     pager.reformat_display();
     pager.frozen_lines = 2;
     pager.upper_mark = 10;

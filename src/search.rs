@@ -53,6 +53,7 @@
 #![allow(unused_imports)]
 use crate::minus_core::utils::{LinesRowMap, display, term};
 use crate::screen::Screen;
+use crate::source::DataSource;
 use crate::{LineNumbers, PagerState};
 use crate::{error::MinusError, input::HashedEventRegister, minus_core::utils, screen};
 use crossterm::{
@@ -146,6 +147,8 @@ pub struct IncrementalSearchOpts<'a> {
     pub initial_upper_mark: usize,
     /// Reference to [`PagerState::screen`]
     pub screen: &'a Screen,
+    /// Reference to [`PagerState::data_source`]
+    pub source: &'a dyn DataSource,
     /// Cached map from logical lines to formatted rows.
     pub lines_to_row_map: &'a LinesRowMap,
     /// Value of [`PagerState::upper_mark`] before starting of search prompt
@@ -164,6 +167,7 @@ impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
             line_numbers: ps.line_numbers,
             initial_upper_mark: ps.upper_mark,
             screen: &ps.screen,
+            source: ps.data_source.as_ref(),
             lines_to_row_map: &ps.lines_to_row_map,
             initial_left_mark: ps.left_mark,
             cols: ps.cols,
@@ -256,7 +260,7 @@ fn preview_line<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &Regex,
     line_idx: usize,
-    line: &'a str,
+    line: &str,
     visible_lines: &mut Vec<Cow<'a, str>>,
     upper_mark: &mut Option<usize>,
     wrapped: bool,
@@ -330,18 +334,15 @@ fn incremental_preview<'a>(
     let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.content_rows);
     let mut upper_mark = None;
 
-    for (line_idx, line) in iso
-        .screen
-        .orig_text
-        .lines()
-        .enumerate()
+    for (line_idx, line) in (0..iso.source.line_count())
+        .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
         .skip(start_line_idx)
     {
         preview_line(
             iso,
             query,
             line_idx,
-            line,
+            &line,
             &mut visible_lines,
             &mut upper_mark,
             false,
@@ -377,18 +378,15 @@ fn incremental_preview<'a>(
     }
 
     if upper_mark.is_none() {
-        for (line_idx, line) in iso
-            .screen
-            .orig_text
-            .lines()
-            .enumerate()
+        for (line_idx, line) in (0..iso.source.line_count())
+            .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
             .take(start_line_idx)
         {
             preview_line(
                 iso,
                 query,
                 line_idx,
-                line,
+                &line,
                 &mut visible_lines,
                 &mut upper_mark,
                 true,
@@ -1411,7 +1409,9 @@ eros.",
             ps.rows = 7;
             ps.frozen_lines = frozen_lines;
             ps.search_state.search_mode = SearchMode::Forward;
-            ps.screen.orig_text = (0..20).fold(String::new(), |t, i| t + &format!("line{i:02}\n"));
+            ps.data_source = Box::new(crate::source::InMemorySource::from(
+                (0..20).fold(String::new(), |t, i| t + &format!("line{i:02}\n")),
+            ));
             ps.reformat_display();
             ps.upper_mark = initial_upper_mark;
 

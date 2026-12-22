@@ -185,7 +185,7 @@ impl InMemorySource {
     ///
     /// The last line stays as it is. minus uses this to skip re-checking the source for new
     /// data while the pager runs.
-    pub fn finish(&mut self) {
+    pub const fn finish(&mut self) {
         self.complete = true;
     }
 }

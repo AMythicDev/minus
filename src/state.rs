@@ -7,16 +7,17 @@ use crate::search::{SearchMode, SearchOpts, next_nth_match};
 use crate::{
     LineNumbers, OutputSink,
     error::{MinusError, TermError},
-    hooks::{Hook, Hooks},
+    hooks::Hooks,
     input::{self, HashedEventRegister},
     minus_core::{
         self, CommandQueue,
         utils::{
             LinesRowMap,
-            display::{self, AppendStyle},
+            display::{self},
         },
     },
     screen::{self, Screen},
+    source::{DataSource, InMemorySource},
     viewport::Viewport,
 };
 use crossterm::terminal;
@@ -26,7 +27,6 @@ use std::collections::BTreeSet;
 use std::{
     borrow::Cow,
     collections::hash_map::RandomState,
-    convert::TryInto,
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -95,7 +95,6 @@ pub struct Selection {
 ///
 /// Various fields are made public so that their values can be accessed while implementing the
 /// trait.
-#[derive(Clone, Debug)]
 pub(crate) struct HelpState {
     pub(crate) screen: Screen,
     pub(crate) upper_mark: usize,
@@ -104,6 +103,8 @@ pub(crate) struct HelpState {
     pub(crate) follow_output: bool,
     pub(crate) line_numbers: LineNumbers,
     pub(crate) frozen_lines: usize,
+    /// The data source the pager had before help was shown; restored on exit
+    pub(crate) data_source: Box<dyn DataSource>,
 }
 #[allow(clippy::module_name_repetitions)]
 pub struct PagerState {
@@ -159,6 +160,9 @@ pub struct PagerState {
     #[cfg_attr(docsrs, cfg(feature = "search"))]
     pub search_state: SearchState,
     pub screen: Screen,
+    /// The data source: the single storage of the text being paged. Mutation happens only
+    /// through the event loop, via [`Command::SetDataSource`](crate::minus_core::commands::Command::SetDataSource).
+    pub(crate) data_source: Box<dyn DataSource>,
     pub selection: Option<Selection>,
     /// The prompt displayed at the bottom wrapped to available terminal width
     pub(crate) prompt: String,
@@ -232,6 +236,7 @@ impl PagerState {
             hooks: Hooks::new(),
             message: None,
             screen: Screen::default(),
+            data_source: Box::new(InMemorySource::new()),
             selection: None,
             displayed_prompt: String::new(),
             show_prompt: true,
@@ -252,8 +257,11 @@ impl PagerState {
             output_sink,
         };
 
+        // The default strategy is ProcessQuit: exit the whole application when the pager
+        // exits. Not installed in test builds — process::exit would kill the test binary.
+        #[cfg(not(test))]
         state.hooks.add_callback(
-            Hook::PostPagerExit,
+            crate::hooks::Hook::PostPagerExit,
             1,
             Box::new(|_| {
                 std::process::exit(0);
@@ -293,7 +301,7 @@ impl PagerState {
     pub(crate) fn reformat_display(&mut self) {
         let format_result = screen::format_lines_into(
             &mut self.screen.formatted_lines,
-            &self.screen.orig_text,
+            self.data_source.as_ref(),
             self.line_numbers,
             self.cols,
             self.screen.line_wrapping,
@@ -310,8 +318,38 @@ impl PagerState {
         self.lines_to_row_map = format_result.lines_to_row_map;
         self.screen.max_line_length = format_result.max_line_length;
 
+        self.screen.line_count = self.data_source.line_count();
         self.screen.unterminated = format_result.num_unterminated;
+        // Snapshot the raw tail line while it is open so the diff check can detect appends
+        // that merge into it
+        self.screen.tail_line = if format_result.num_unterminated > 0 {
+            self.data_source
+                .line(self.screen.line_count - 1)
+                .map(Cow::into_owned)
+        } else {
+            None
+        };
         self.format_prompt();
+    }
+
+    /// Checks whether the data source changed since the last formatting
+    ///
+    /// This is the diff the dynamic loop runs on every poll: a complete source short-circuits,
+    /// a line-count change means new lines, and an open tail is the only thing that can change
+    /// without a line-count change (appends merge into it), so its raw content is compared
+    /// against the [`Screen::tail_line`] snapshot.
+    pub(crate) fn source_changed(&self, src: &dyn DataSource) -> bool {
+        if src.is_complete() {
+            return false;
+        }
+        let new_count = src.line_count();
+        if new_count != self.screen.line_count {
+            return true;
+        }
+        if self.screen.unterminated > 0 {
+            return src.line(new_count - 1).as_deref() != self.screen.tail_line.as_deref();
+        }
+        false
     }
 
     /// Reformat the inputted prompt to how it should be displayed
@@ -416,6 +454,10 @@ impl PagerState {
         }
         let help_text = self.input_classifier.format_help().unwrap_or_default();
 
+        // The help screen gets its own complete source; the pager's source is restored on exit
+        let mut help_source = InMemorySource::from(help_text);
+        help_source.finish();
+
         let saved = HelpState {
             screen: std::mem::take(&mut self.screen),
             upper_mark: self.upper_mark,
@@ -424,11 +466,10 @@ impl PagerState {
             follow_output: self.follow_output,
             line_numbers: self.line_numbers,
             frozen_lines: self.frozen_lines,
+            data_source: std::mem::replace(&mut self.data_source, Box::new(help_source)),
         };
 
         self.screen = Screen::default();
-        self.screen.orig_text = help_text;
-        self.screen.line_count = self.screen.orig_text.lines().count();
         self.screen.line_wrapping = false;
         self.upper_mark = 0;
         self.left_mark = 0;
@@ -451,6 +492,7 @@ impl PagerState {
             self.follow_output = saved.follow_output;
             self.line_numbers = saved.line_numbers;
             self.frozen_lines = saved.frozen_lines;
+            self.data_source = saved.data_source;
             self.message = None;
             self.reformat_display();
         }
@@ -528,22 +570,22 @@ impl PagerState {
 
     pub(crate) fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
-        let lines = self.screen.orig_text.lines().collect::<Vec<_>>();
         let start_line = self.lines_to_row_map.row_to_line(start.absolute_row)?;
         let end_line = self.lines_to_row_map.row_to_line(end.absolute_row)?;
 
         let mut selected: Vec<String> = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
         for line_idx in start_line..=end_line {
-            let line = *lines.get(line_idx)?;
-            let line_len = screen::visible_chars(line).count();
+            // Only the selected lines are read from the source
+            let line = self.data_source.line(line_idx)?;
+            let line_len = screen::visible_chars(&line).count();
             let start_col = if line_idx == start_line {
-                self.selection_col_in_line(start, line_idx, line)
+                self.selection_col_in_line(start, line_idx, &line)
                     .min(line_len)
             } else {
                 0
             };
             let end_col = if line_idx == end_line {
-                self.selection_col_in_line(end, line_idx, line)
+                self.selection_col_in_line(end, line_idx, &line)
                     .saturating_add(1)
                     .min(line_len)
             } else {
@@ -551,7 +593,7 @@ impl PagerState {
             };
 
             selected.push(
-                screen::visible_chars(line)
+                screen::visible_chars(&line)
                     .skip(start_col)
                     .take(end_col.saturating_sub(start_col))
                     .collect(),
@@ -680,37 +722,6 @@ impl PagerState {
 
         preceding_chars.saturating_add(selection.col)
     }
-
-    pub(crate) fn append_str(&mut self, text: &str) -> AppendStyle {
-        let old_lc = self.screen.line_count();
-        let old_lc_dgts = minus_core::utils::digits(old_lc);
-        let mut append_result = self.screen.push_screen_buf(
-            text,
-            self.line_numbers,
-            self.cols.try_into().unwrap(),
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        );
-        let new_lc = self.screen.line_count();
-        let new_lc_dgts = minus_core::utils::digits(new_lc);
-        #[cfg(feature = "search")]
-        {
-            let mut append_search_idx = append_result.append_search_idx;
-            self.search_state.search_idx.append(&mut append_search_idx);
-        }
-        self.lines_to_row_map.append(
-            &mut append_result.lines_to_row_map,
-            append_result.clean_append,
-        );
-
-        if self.line_numbers.is_on() && (new_lc_dgts != old_lc_dgts && old_lc_dgts != 0) {
-            self.reformat_display();
-            return AppendStyle::FullRedraw;
-        }
-
-        let total_rows = self.screen.formatted_lines_count();
-        AppendStyle::PartialUpdate((total_rows - append_result.rows_formatted, total_rows))
-    }
 }
 
 fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str> {
@@ -767,7 +778,7 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
 #[cfg(test)]
 mod tests {
     use super::{PagerState, Selection};
-    use crate::LineNumbers;
+    use crate::{LineNumbers, source::InMemorySource};
     use std::fmt::Write as _;
 
     #[test]
@@ -775,10 +786,13 @@ mod tests {
         let mut ps = PagerState::new().unwrap();
         ps.rows = 10;
         ps.cols = 5;
-        ps.screen.orig_text = (0..9).fold("abcdefghij\n".to_string(), |mut text, i| {
-            let _ = writeln!(text, "l{i}");
-            text
-        });
+        ps.data_source = Box::new((0..9).fold(
+            InMemorySource::from("abcdefghij\n"),
+            |mut text, i| {
+                let _ = writeln!(text, "l{i}");
+                text
+            },
+        ));
         ps.reformat_display();
         ps.frozen_lines = 1;
 
@@ -823,7 +837,7 @@ mod tests {
     #[test]
     fn show_help_saves_and_restores_frozen_lines() {
         let mut ps = PagerState::new().unwrap();
-        ps.screen.orig_text = "a\nb\nc\nd\n".to_string();
+        ps.data_source = Box::new(InMemorySource::from("a\nb\nc\nd\n"));
         ps.reformat_display();
         ps.frozen_lines = 2;
 
@@ -840,10 +854,10 @@ mod tests {
     fn eof_detection_accounts_for_frozen_rows() {
         let mut ps = PagerState::new().unwrap();
         ps.rows = 5;
-        ps.screen.orig_text = (0..8).fold(String::new(), |mut text, i| {
+        ps.data_source = Box::new((0..8).fold(InMemorySource::new(), |mut text, i| {
             let _ = writeln!(text, "line {i}");
             text
-        });
+        }));
         ps.reformat_display();
         ps.frozen_lines = 2;
 
@@ -864,7 +878,7 @@ mod tests {
         ps.line_numbers = LineNumbers::Enabled;
         ps.screen.line_wrapping = false;
         ps.left_mark = 3;
-        ps.screen.orig_text = "abcdefghij\nklmnopqrst\nuvwxyz\n".to_string();
+        ps.data_source = Box::new(InMemorySource::from("abcdefghij\nklmnopqrst\nuvwxyz\n"));
         ps.reformat_display();
 
         let padding = ps.line_number_padding() as u16;
@@ -881,7 +895,7 @@ mod tests {
     fn extract_selection_across_wrapped_rows() {
         let mut ps = PagerState::new().unwrap();
         ps.cols = 6;
-        ps.screen.orig_text = "abcdefghi\njklmnop\n".to_string();
+        ps.data_source = Box::new(InMemorySource::from("abcdefghi\njklmnop\n"));
         ps.reformat_display();
         ps.selection_anchor = Some(Selection {
             absolute_row: 0,
@@ -893,6 +907,46 @@ mod tests {
         });
 
         assert_eq!(ps.extract_selection().as_deref(), Some("cdefghi\njklm"));
+    }
+
+    #[test]
+    fn source_changed_tracks_appends() {
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        let mut ps = PagerState::new().unwrap();
+        // The shared Arc<Mutex<InMemorySource>> pattern a dynamic feed uses
+        let source = Arc::new(Mutex::new(InMemorySource::new()));
+        ps.data_source = Box::new(source.clone());
+
+        // Nothing formatted yet: any append is a line-count change
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
+        source.lock().append("abc\n");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+
+        ps.reformat_display();
+        // Idle with a terminated tail: nothing can change without growing the count
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
+
+        // Appending a new line grows the count
+        source.lock().append("def");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+        ps.reformat_display();
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
+
+        // Appending into the open tail without a newline changes only the tail
+        source.lock().append("ghi");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+
+        // Terminating the tail changes it too
+        source.lock().append("\n");
+        assert!(ps.source_changed(ps.data_source.as_ref()));
+        ps.reformat_display();
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
+
+        // A complete source short-circuits the check
+        source.lock().finish();
+        assert!(!ps.source_changed(ps.data_source.as_ref()));
     }
 
     #[test]

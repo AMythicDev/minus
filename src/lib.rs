@@ -31,26 +31,31 @@
 //! ## Threads
 //!
 //! ```rust,no_run
+//! use minus::{MinusError, Pager, source::InMemorySource};
+//! use parking_lot::Mutex;
 //! use std::{
-//!     fmt::Write,
+//!     sync::Arc,
 //!     thread::{spawn, sleep},
 //!     time::Duration
 //! };
 //!
 //! # #[cfg(feature = "dynamic_output")]
 //! use minus::dynamic_paging;
-//! use minus::{MinusError, Pager};
 //!
 //! fn main() -> Result<(), MinusError> {
-//!     // Initialize the pager
+//!     // Initialize the pager with a shared in-memory source
+//!     let source = Arc::new(Mutex::new(InMemorySource::new()));
 //!     let mut pager = Pager::new();
+//!     # #[cfg(feature = "dynamic_output")]
+//!     pager.set_data_source(source.clone())?;
 //!     // Run the pager in a separate thread
 //!     let pager2 = pager.clone();
 //!     # #[cfg(feature = "dynamic_output")]
 //!     let pager_thread = spawn(move || dynamic_paging(pager2));
 //!
 //!     for i in 0..=100_u32 {
-//!         writeln!(pager, "{}", i);
+//!         // Feed the source; minus polls it and updates the display
+//!         source.lock().append(&format!("{i}\n"));
 //!         sleep(Duration::from_millis(100));
 //!     }
 //!     # #[cfg(feature = "dynamic_output")]
@@ -62,24 +67,26 @@
 //! ## tokio
 //!
 //! ```rust,no_run
-//! use std::time::Duration;
-//! use std::fmt::Write;
+//! use minus::{MinusError, Pager, source::InMemorySource};
+//! use parking_lot::Mutex;
+//! use std::{sync::Arc, time::Duration};
 //!
 //! # #[cfg(feature = "dynamic_output")]
 //! use minus::dynamic_paging;
-//! use minus::{MinusError, Pager};
 //!
 //! use tokio::{join, task::spawn_blocking, time::sleep};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), MinusError> {
-//!     // Initialize the pager
+//!     // Initialize the pager with a shared in-memory source
+//!     let source = Arc::new(Mutex::new(InMemorySource::new()));
 //!     let mut pager = Pager::new();
-//!     // Asynchronously send data to the pager
+//!     # #[cfg(feature = "dynamic_output")]
+//!     pager.set_data_source(source.clone())?;
+//!     // Asynchronously feed the source; minus polls it and updates the display
 //!     let increment = async {
-//!         let mut pager = pager.clone();
 //!         for i in 0..=100_u32 {
-//!             writeln!(pager, "{}", i);
+//!             source.lock().append(&format!("{i}\n"));
 //!             sleep(Duration::from_millis(100)).await;
 //!         }
 //!         Result::<_, MinusError>::Ok(())
@@ -102,6 +109,7 @@
 //!
 //! ## Static output
 //! ```rust,no_run
+//! use minus::source::InMemorySource;
 //! use std::fmt::Write;
 //!
 //! # #[cfg(feature = "static_output")]
@@ -109,12 +117,15 @@
 //! use minus::{MinusError, Pager};
 //!
 //! fn main() -> Result<(), MinusError> {
-//!     // Initialize a default static configuration
-//!     let mut output = Pager::new();
-//!     // Push numbers blockingly
+//!     // Build the source holding the text
+//!     let mut source = InMemorySource::new();
 //!     for i in 0..=30 {
-//!         writeln!(output, "{}", i)?;
+//!         writeln!(source, "{}", i)?;
 //!     }
+//!     // Initialize a default static configuration
+//!     let output = Pager::new();
+//!     # #[cfg(feature = "static_output")]
+//!     output.set_data_source(source)?;
 //!     // Run the pager
 //!     # #[cfg(feature = "static_output")]
 //!     minus::page_all(output)?;

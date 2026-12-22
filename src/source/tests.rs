@@ -191,7 +191,7 @@ fn from_impls() {
 #[test]
 fn fmt_write_appends() {
     let mut src = InMemorySource::new();
-    writeln!(src, "Hello {}", "World").unwrap();
+    writeln!(src, "Hello World").unwrap();
     writeln!(src, "second line").unwrap();
     assert_eq!(src.line_count(), 2);
     assert_eq!(src.line(0).as_deref(), Some("Hello World"));
@@ -227,7 +227,7 @@ fn shared_source_through_mutex_lock() {
 #[test]
 fn shared_source_through_arc_zero_copy() {
     let source = Arc::new(InMemorySource::from("abc\ndef\n"));
-    let dyn_source: Box<dyn DataSource> = Box::new(source.clone());
+    let dyn_source: Box<dyn DataSource> = Box::new(source);
 
     assert_eq!(dyn_source.line_count(), 2);
     assert_eq!(dyn_source.line(0).as_deref(), Some("abc"));
