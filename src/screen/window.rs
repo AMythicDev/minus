@@ -202,8 +202,9 @@ pub fn scan_lines(
     #[cfg(feature = "search")]
     drop(stats.search_idx.split_off(&row));
 
+    let mut lines = source.lines(from_line..layout.line_count);
     for idx in from_line..layout.line_count {
-        let line = source.line(idx).unwrap_or_default();
+        let line = lines.next().unwrap_or_default();
         map.record(idx, row);
         stats.last_line_row = row;
         stats.max_line_length = stats.max_line_length.max(line.len());
@@ -239,11 +240,12 @@ pub fn format_row_range(
         return out;
     };
 
+    let mut lines = source.lines(first_line..layout.line_count);
     for idx in first_line..layout.line_count {
         if first_row >= range.end {
             break;
         }
-        let line = source.line(idx).unwrap_or_default();
+        let line = lines.next().unwrap_or_default();
         match layout.push_rows(&line, idx, first_row, &range, &mut out) {
             Some(span) => first_row += span,
             None => break,

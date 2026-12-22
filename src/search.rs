@@ -385,8 +385,11 @@ fn incremental_preview<'a>(
     let mut upper_mark = None;
 
     let mut next_row = None;
-    for (line_idx, line) in (start_line_idx..iso.source.line_count())
-        .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
+    for (line_idx, line) in iso
+        .source
+        .lines(start_line_idx..iso.source.line_count())
+        .enumerate()
+        .map(|(i, line)| (start_line_idx + i, line))
     {
         preview_line(
             iso,
@@ -424,8 +427,10 @@ fn incremental_preview<'a>(
     if upper_mark.is_none() {
         // The pass over the lines above the viewport starts at the very first row
         let mut next_row = Some(0);
-        for (line_idx, line) in (0..start_line_idx.min(iso.source.line_count()))
-            .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
+        for (line_idx, line) in iso
+            .source
+            .lines(0..start_line_idx.min(iso.source.line_count()))
+            .enumerate()
         {
             preview_line(
                 iso,

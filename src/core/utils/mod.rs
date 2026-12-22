@@ -61,8 +61,9 @@ impl LinesRowMap {
 
         let checkpoint = line / STRIDE;
         let mut row = *self.checkpoints.get(checkpoint)?;
+        let mut lines = source.lines(checkpoint * STRIDE..line);
         for idx in checkpoint * STRIDE..line {
-            row += layout.row_span(&source.line(idx).unwrap_or_default(), idx);
+            row += layout.row_span(&lines.next().unwrap_or_default(), idx);
         }
         Some(row)
     }
@@ -89,8 +90,9 @@ impl LinesRowMap {
             .partition_point(|&start| start <= row)
             .saturating_sub(1);
         let mut first_row = *self.checkpoints.get(checkpoint)?;
+        let mut lines = source.lines(checkpoint * STRIDE..count);
         for idx in checkpoint * STRIDE..count {
-            let span = layout.row_span(&source.line(idx).unwrap_or_default(), idx);
+            let span = layout.row_span(&lines.next().unwrap_or_default(), idx);
             if row < first_row + span || idx == last {
                 return Some((idx, first_row));
             }

@@ -17,6 +17,7 @@ use std::{
     borrow::Cow,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
+    ops::Range,
     path::Path,
     sync::{
         Arc,
@@ -32,6 +33,11 @@ use super::DataSource;
 
 /// How much of the file one indexing step reads at a time
 const CHUNK: usize = 64 * 1024;
+/// How much a [`Lines`] iterator reads at first, and the most it ever reads at once. The read
+/// size doubles with every refill, so a short run of lines stays cheap while a long scan
+/// reads in large pieces.
+const FIRST_READ: usize = 16 * 1024;
+const MAX_READ: usize = 1024 * 1024;
 /// How long the follow loop sleeps once it has caught up with the file
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -151,6 +157,83 @@ impl FileSource {
     }
 }
 
+/// Turn the raw bytes of a line into text, like `str::lines` would give it: without the trailing
+/// `\n` and a `\r` right before it, and with invalid UTF-8 replaced
+fn decode_line(mut bytes: &[u8]) -> Cow<'static, str> {
+    if let Some(rest) = bytes.strip_suffix(b"\n") {
+        bytes = rest.strip_suffix(b"\r").unwrap_or(rest);
+    }
+    Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Reads consecutive lines with few, large reads instead of a seek and a read for each
+struct Lines<'a> {
+    shared: &'a Shared,
+    next: usize,
+    end: usize,
+    /// The bytes of the file starting at `buf_start`
+    buf: Vec<u8>,
+    buf_start: u64,
+    read_size: usize,
+}
+
+impl Lines<'_> {
+    /// Make `buf` hold the file bytes from `start` to `end`, and more if it is cheap to
+    fn fill(&mut self, start: u64, end: u64, indexed: u64) {
+        let want = (end - start)
+            .max(self.read_size as u64)
+            .min(indexed - start);
+        self.read_size = (self.read_size * 2).min(MAX_READ);
+
+        self.buf.clear();
+        self.buf_start = start;
+        let Ok(len) = usize::try_from(want) else {
+            return;
+        };
+        self.buf.resize(len, 0);
+        let mut file = self.shared.file.lock();
+        // shortcut: a failed read (the file shrank since indexing) leaves the buffer empty and
+        // shows empty lines until the next step re-indexes, like `FileSource::line`
+        if file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut self.buf))
+            .is_err()
+        {
+            self.buf.clear();
+        }
+    }
+}
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = Cow<'a, str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        let (start, end, indexed) = {
+            let index = self.shared.index.read();
+            let start = *index.starts.get(self.next)?;
+            let end = index
+                .starts
+                .get(self.next + 1)
+                .copied()
+                .unwrap_or(index.len);
+            (start, end, index.len)
+        };
+        self.next += 1;
+
+        let buffered = self.buf_start..self.buf_start + self.buf.len() as u64;
+        if !(buffered.contains(&start) && end <= buffered.end) {
+            self.fill(start, end, indexed);
+        }
+
+        let from = usize::try_from(start - self.buf_start).ok()?;
+        let to = usize::try_from(end - self.buf_start).ok()?;
+        Some(decode_line(self.buf.get(from..to).unwrap_or_default()))
+    }
+}
+
 impl Drop for FileSource {
     fn drop(&mut self) {
         // The thread notices on its next iteration; it is not joined so dropping never blocks
@@ -187,14 +270,18 @@ impl DataSource for FileSource {
             }
         }
 
-        // Mimic `str::lines`: strip a trailing `\n` and a `\r` right before it
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-        }
-        Some(Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()))
+        Some(decode_line(&bytes))
+    }
+
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        Box::new(Lines {
+            shared: &self.shared,
+            next: range.start,
+            end: range.end,
+            buf: Vec::new(),
+            buf_start: 0,
+            read_size: FIRST_READ,
+        })
     }
 
     fn last_line_terminated(&self) -> bool {

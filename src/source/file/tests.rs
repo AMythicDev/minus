@@ -100,13 +100,12 @@ fn invalid_utf8_is_lossy() {
     assert_eq!(lines(&src), ["a\u{fffd}b", "▲"]);
 }
 
-#[test]
-fn matches_str_lines_across_chunks() {
-    // Large enough to straddle many indexing chunks, with varied lengths, empty lines and
-    // multi-byte characters
+/// Large enough to straddle many indexing chunks, with varied lengths, empty lines, CRLF and
+/// multi-byte characters
+fn random_text(lines: usize) -> String {
     let mut text = String::new();
     let mut state = 0x5eed_u64;
-    for i in 0..20_000 {
+    for i in 0..lines {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
@@ -123,11 +122,123 @@ fn matches_str_lines_across_chunks() {
         });
     }
     text.push_str("unterminated");
+    text
+}
+
+#[test]
+fn matches_str_lines_across_chunks() {
+    let text = random_text(20_000);
     assert!(text.len() > 3 * super::CHUNK);
 
     let file = TempFile::new(text.as_bytes());
     let src = file.source();
     assert_eq!(lines(&src), text.lines().collect::<Vec<_>>());
+}
+
+// A backwards range is a case worth checking on purpose
+#[allow(clippy::reversed_empty_ranges)]
+#[test]
+fn lines_matches_line_for_any_range() {
+    // Long enough that runs of lines span several refills of the growing read size
+    let text = random_text(150_000);
+    assert!(text.len() > 4 * super::MAX_READ);
+    let expected: Vec<_> = text.lines().collect();
+
+    let file = TempFile::new(text.as_bytes());
+    let src = file.source();
+    let count = src.line_count();
+    assert_eq!(count, expected.len());
+
+    for range in [
+        0..count,
+        0..0,
+        0..1,
+        7..8,
+        100..2_500,
+        count / 2..count / 2 + 40,
+        count - 3..count,
+        count - 3..count + 100,
+        count..count + 5,
+        5..2,
+    ] {
+        let got: Vec<_> = src.lines(range.clone()).collect();
+        let want = expected
+            .get(range.start.min(count)..range.end.min(count).max(range.start.min(count)))
+            .unwrap_or_default();
+        assert_eq!(got, want, "range {range:?}");
+    }
+}
+
+#[test]
+fn lines_reads_a_line_longer_than_any_read() {
+    let long = "y".repeat(2 * super::MAX_READ + 123);
+    let text = format!("before\n{long}\nafter\n");
+    let file = TempFile::new(text.as_bytes());
+    let src = file.source();
+
+    let got: Vec<_> = src.lines(0..3).collect();
+    assert_eq!(got, ["before", long.as_str(), "after"]);
+    // Starting in the middle of the run, on the long line itself
+    assert_eq!(src.lines(1..2).next().as_deref(), Some(long.as_str()));
+}
+
+#[test]
+fn lines_sees_growth_and_survives_truncation() {
+    let file = TempFile::new(b"one\ntwo\nthr");
+    let src = file.source();
+    assert_eq!(src.lines(0..10).collect::<Vec<_>>(), ["one", "two", "thr"]);
+
+    file.append(b"ee\nfour\n");
+    src.shared.step().unwrap();
+    assert_eq!(
+        src.lines(0..10).collect::<Vec<_>>(),
+        ["one", "two", "three", "four"]
+    );
+
+    // The file shrinks while a run of lines is being read: the run ends without panicking
+    let mut run = src.lines(0..4);
+    assert_eq!(run.next().as_deref(), Some("one"));
+    File::create(&file.0).unwrap().write_all(b"x\n").unwrap();
+    src.shared.step().unwrap();
+    assert_eq!(run.next(), None);
+    assert_eq!(src.lines(0..4).collect::<Vec<_>>(), ["x"]);
+}
+
+#[test]
+fn a_scan_gives_the_same_result_for_a_file_and_for_memory() {
+    use crate::{LineNumbers, source::InMemorySource, state::PagerState};
+
+    // More lines than one checkpoint stride, so lookups cross checkpoints too
+    let text = random_text(3_000);
+    let file = TempFile::new(text.as_bytes());
+    let from_file = file.source();
+    let from_memory = InMemorySource::from(text.as_str());
+
+    let rows = |source: Box<dyn DataSource>, line_numbers| {
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = 40;
+        ps.line_numbers = line_numbers;
+        ps.data_source = source;
+        ps.reformat_display();
+        (
+            ps.screen.row_count,
+            ps.screen.max_line_length,
+            ps.all_rows(),
+            ps.row_of_line(2_500),
+            ps.line_of_row(ps.screen.row_count / 2),
+        )
+    };
+    for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
+        assert_eq!(
+            rows(Box::new(from_memory.clone()), line_numbers),
+            rows(
+                Box::new(FileSource {
+                    shared: from_file.shared.clone()
+                }),
+                line_numbers
+            ),
+        );
+    }
 }
 
 #[test]

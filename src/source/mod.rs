@@ -43,7 +43,7 @@
 //! assert_eq!(dyn_source.line(0).as_deref(), Some("Hello"));
 //! ```
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
 
 use parking_lot::Mutex;
 
@@ -89,6 +89,16 @@ pub trait DataSource: Send + Sync + 'static {
     /// Returns [`None`] if `idx` is out of bounds.
     #[must_use]
     fn line(&self, idx: usize) -> Option<Cow<'_, str>>;
+
+    /// The lines in `range`, in order, as [`line`](Self::line) returns them
+    ///
+    /// Lines past [`line_count`](Self::line_count) are not yielded. minus reads lines in runs
+    /// whenever it scans or formats a stretch of text, so sources where reading consecutive
+    /// lines is much cheaper than reading them one by one (a file, a database) should
+    /// override this. The default calls [`line`](Self::line) for each index.
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        Box::new(range.map_while(move |idx| self.line(idx)))
+    }
 
     /// Whether the last line may still receive more text (mid-line append)
     #[must_use]
@@ -292,6 +302,10 @@ impl<S: DataSource + ?Sized> DataSource for Arc<S> {
         // The data lives as long as the Arc, so the borrowed variant can be returned
         // directly without copying.
         self.as_ref().line(idx)
+    }
+
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        self.as_ref().lines(range)
     }
 
     fn last_line_terminated(&self) -> bool {

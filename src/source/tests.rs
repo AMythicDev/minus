@@ -235,3 +235,28 @@ fn shared_source_through_arc_zero_copy() {
     assert!(dyn_source.last_line_terminated());
     assert!(!dyn_source.is_complete());
 }
+
+// A backwards range is a case worth checking on purpose
+#[allow(clippy::reversed_empty_ranges)]
+#[test]
+fn lines_defaults_to_calling_line() {
+    let src = InMemorySource::from("a\nb\nc\n");
+    let all = |range| {
+        src.lines(range)
+            .map(std::borrow::Cow::into_owned)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(all(0..3), ["a", "b", "c"]);
+    assert_eq!(all(1..2), ["b"]);
+    // Past the end nothing is yielded, and an empty or backwards range is empty
+    assert_eq!(all(2..10), ["c"]);
+    assert_eq!(all(3..9), Vec::<String>::new());
+    assert_eq!(all(2..2), Vec::<String>::new());
+    assert_eq!(all(2..1), Vec::<String>::new());
+
+    // The shared wrappers forward it
+    let shared = Arc::new(Mutex::new(InMemorySource::from("x\ny\n")));
+    let dyn_source: Box<dyn DataSource> = Box::new(shared);
+    assert_eq!(dyn_source.lines(0..5).collect::<Vec<_>>(), ["x", "y"]);
+}
