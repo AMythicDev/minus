@@ -68,6 +68,19 @@ impl<'a> RowLayout<'a> {
 }
 
 impl RowLayout<'_> {
+    /// Number of display rows `line` (line number `idx`) occupies
+    pub(crate) fn row_span(&self, line: &str, idx: usize) -> usize {
+        format_line(
+            line,
+            self.digits(),
+            idx,
+            self.line_numbers,
+            self.cols,
+            self.line_wrapping,
+        )
+        .count()
+    }
+
     const fn digits(&self) -> usize {
         minus_core::utils::digits(self.line_count)
     }
@@ -108,7 +121,8 @@ impl RowLayout<'_> {
     }
 
     /// Push the rows of line `idx` that fall in `range` to `out`. `first_row` is the display
-    /// row the line starts at.
+    /// row the line starts at. Returns the number of rows of the line, or [`None`] if it
+    /// reaches past the end of `range`, which is when nothing after it is needed.
     fn push_rows(
         &self,
         line: &str,
@@ -116,7 +130,7 @@ impl RowLayout<'_> {
         first_row: usize,
         range: &Range<usize>,
         out: &mut Vec<String>,
-    ) {
+    ) -> Option<usize> {
         let rows = format_line(
             line,
             self.digits(),
@@ -128,7 +142,7 @@ impl RowLayout<'_> {
         #[cfg(feature = "search")]
         let rows = format_search_rows(rows, self.search_term).map(|(row, _)| row);
 
-        push_in_range(rows, first_row, range, out);
+        push_in_range(rows, first_row, range, out)
     }
 }
 
@@ -137,16 +151,19 @@ fn push_in_range<D: fmt::Display>(
     first_row: usize,
     range: &Range<usize>,
     out: &mut Vec<String>,
-) {
+) -> Option<usize> {
+    let mut count = 0;
     for (i, row) in rows.enumerate() {
         let abs = first_row + i;
         if abs >= range.end {
-            break;
+            return None;
         }
         if abs >= range.start {
             out.push(row.to_string());
         }
+        count = i + 1;
     }
+    Some(count)
 }
 
 /// What the scan pass learns about the text
@@ -156,6 +173,8 @@ pub struct ScanStats {
     pub row_count: usize,
     /// Length in bytes of the longest line
     pub max_line_length: usize,
+    /// Display row the last scanned line starts at
+    pub last_line_row: usize,
     /// Rows matching the search term
     #[cfg(feature = "search")]
     pub search_idx: BTreeSet<usize>,
@@ -163,27 +182,30 @@ pub struct ScanStats {
 
 /// Scan lines `from_line..layout.line_count` of `source`
 ///
-/// `map` and `stats` describe the text up to `from_line` and are extended to cover the rest.
-/// Everything at or after `from_line` is replaced, so the scan can resume at the open last line
-/// of a source that grew. Pass `from_line == 0` with fresh state for a full scan.
+/// `from_row` is the display row `from_line` starts at. `map` and `stats` describe the text up
+/// to there and are extended to cover the rest. Everything at or after `from_line` is replaced,
+/// so the scan can resume at the open last line of a source that grew. Pass `0` and `0` with
+/// fresh state for a full scan.
 ///
 /// Only one line is held at a time.
 pub fn scan_lines(
     source: &dyn DataSource,
     layout: &RowLayout<'_>,
     from_line: usize,
+    from_row: usize,
     map: &mut LinesRowMap,
     stats: &mut ScanStats,
 ) {
-    // The row the scan resumes at: where `from_line` started, or the end of the text
-    let mut row = map.get(from_line).copied().unwrap_or(stats.row_count);
+    let mut row = from_row;
+    stats.last_line_row = from_row;
     map.truncate(from_line);
     #[cfg(feature = "search")]
     drop(stats.search_idx.split_off(&row));
 
     for idx in from_line..layout.line_count {
         let line = source.line(idx).unwrap_or_default();
-        map.insert(row);
+        map.record(idx, row);
+        stats.last_line_row = row;
         stats.max_line_length = stats.max_line_length.max(line.len());
         row += layout.count_rows(
             &line,
@@ -210,22 +232,22 @@ pub fn format_row_range(
 ) -> Vec<String> {
     let range = range.start..range.end.min(row_count);
     let mut out = Vec::with_capacity(range.len());
-    let Some(first_line) = (!range.is_empty())
-        .then(|| map.row_to_line(range.start))
+    let Some((first_line, mut first_row)) = (!range.is_empty())
+        .then(|| map.locate_row(source, layout, range.start))
         .flatten()
     else {
         return out;
     };
 
     for idx in first_line..layout.line_count {
-        let Some(&first_row) = map.get(idx) else {
-            break;
-        };
         if first_row >= range.end {
             break;
         }
         let line = source.line(idx).unwrap_or_default();
-        layout.push_rows(&line, idx, first_row, &range, &mut out);
+        match layout.push_rows(&line, idx, first_row, &range, &mut out) {
+            Some(span) => first_row += span,
+            None => break,
+        }
     }
     out
 }

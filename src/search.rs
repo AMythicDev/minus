@@ -214,6 +214,18 @@ impl IncrementalSearchOpts<'_> {
     const fn line_number_digits(&self) -> usize {
         utils::digits(self.screen.line_count())
     }
+
+    /// The first display row of line `line`
+    fn row_of_line(&self, line: usize) -> Option<usize> {
+        self.lines_to_row_map
+            .row_of_line(self.source, &self.layout, line)
+    }
+
+    /// The line that display row `row` belongs to
+    fn line_of_row(&self, row: usize) -> Option<usize> {
+        self.lines_to_row_map
+            .line_of_row(self.source, &self.layout, row)
+    }
 }
 
 #[allow(clippy::fallible_impl_from)]
@@ -289,21 +301,29 @@ fn line_matches_query(line: &str, query: &Regex) -> bool {
     query.is_match(stripped.as_ref())
 }
 
+/// Adds the rows of one line to the preview
+///
+/// `next_row` is the display row the line starts at, if it is known from the line before. It is
+/// updated to where the next line starts. Lines that are skipped without being wrapped leave it
+/// unknown, and it is looked up when it is needed.
+#[allow(clippy::too_many_arguments)]
 fn preview_line<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &Regex,
     line_idx: usize,
     line: &str,
+    next_row: &mut Option<usize>,
     visible_lines: &mut Vec<Cow<'a, str>>,
     upper_mark: &mut Option<usize>,
     wrapped: bool,
 ) {
     // Skip all lines that don't have any match
     if upper_mark.is_none() && !line_matches_query(line, query) {
+        *next_row = None;
         return;
     }
 
-    let row_start = *iso.lines_to_row_map.get(line_idx).unwrap_or(&0);
+    let row_start = next_row.unwrap_or_else(|| iso.row_of_line(line_idx).unwrap_or(0));
     let mut match_row_idx = None;
     let formatted_rows = screen::format_line(
         line,
@@ -329,6 +349,7 @@ fn preview_line<'a>(
             }
         })
         .collect::<Vec<Cow<str>>>();
+    *next_row = Some(row_start + formatted_rows.len());
 
     if upper_mark.is_none() {
         if match_row_idx.is_none() {
@@ -358,23 +379,21 @@ fn incremental_preview<'a>(
         return None;
     }
 
-    let start_line_idx = iso
-        .lines_to_row_map
-        .row_to_line(iso.initial_upper_mark)?
-        .saturating_sub(1);
+    let start_line_idx = iso.line_of_row(iso.initial_upper_mark)?.saturating_sub(1);
 
     let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.content_rows);
     let mut upper_mark = None;
 
-    for (line_idx, line) in (0..iso.source.line_count())
+    let mut next_row = None;
+    for (line_idx, line) in (start_line_idx..iso.source.line_count())
         .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
-        .skip(start_line_idx)
     {
         preview_line(
             iso,
             query,
             line_idx,
             &line,
+            &mut next_row,
             &mut visible_lines,
             &mut upper_mark,
             false,
@@ -403,15 +422,17 @@ fn incremental_preview<'a>(
     }
 
     if upper_mark.is_none() {
-        for (line_idx, line) in (0..iso.source.line_count())
+        // The pass over the lines above the viewport starts at the very first row
+        let mut next_row = Some(0);
+        for (line_idx, line) in (0..start_line_idx.min(iso.source.line_count()))
             .filter_map(|idx| iso.source.line(idx).map(|line| (idx, line)))
-            .take(start_line_idx)
         {
             preview_line(
                 iso,
                 query,
                 line_idx,
                 &line,
+                &mut next_row,
                 &mut visible_lines,
                 &mut upper_mark,
                 true,

@@ -28,12 +28,15 @@ mod scan {
     fn full_scan(source: &dyn DataSource, layout: &RowLayout<'_>) -> (LinesRowMap, ScanStats) {
         let mut map = LinesRowMap::new();
         let mut stats = ScanStats::default();
-        scan_lines(source, layout, 0, &mut map, &mut stats);
+        scan_lines(source, layout, 0, 0, &mut map, &mut stats);
         (map, stats)
     }
 
-    fn starts(map: &LinesRowMap) -> Vec<usize> {
-        (0..map.len()).map(|line| *map.get(line).unwrap()).collect()
+    /// The first row of every line, as the map reports it
+    fn starts(source: &dyn DataSource, layout: &RowLayout<'_>, map: &LinesRowMap) -> Vec<usize> {
+        (0..layout.line_count)
+            .map(|line| map.row_of_line(source, layout, line).unwrap())
+            .collect()
     }
 
     #[test]
@@ -42,7 +45,7 @@ mod scan {
         let layout = layout(&source, 20, LineNumbers::Disabled);
         let (map, stats) = full_scan(&source, &layout);
 
-        assert_eq!(starts(&map), [0, 1, 4, 5, 8]);
+        assert_eq!(starts(&source, &layout, &map), [0, 1, 4, 5, 8]);
         assert_eq!(stats.row_count, 10);
         assert_eq!(
             stats.max_line_length,
@@ -55,7 +58,8 @@ mod scan {
         let source = InMemorySource::new();
         let layout = layout(&source, 20, LineNumbers::Disabled);
         let (map, stats) = full_scan(&source, &layout);
-        assert_eq!(map.len(), 0);
+        assert_eq!(map.row_of_line(&source, &layout, 0), None);
+        assert_eq!(map.line_of_row(&source, &layout, 0), None);
         assert_eq!(stats.row_count, 0);
         assert_eq!(
             format_row_range(&source, &layout, &map, 0, 0..10),
@@ -112,15 +116,122 @@ mod scan {
         for chunk in chunks {
             source.append(chunk);
             let layout = layout(&source, 12, LineNumbers::Disabled);
-            let from = if tail_open { scanned - 1 } else { scanned };
-            scan_lines(&source, &layout, from, &mut map, &mut stats);
+            let (from, from_row) = if tail_open {
+                (scanned - 1, stats.last_line_row)
+            } else {
+                (scanned, stats.row_count)
+            };
+            scan_lines(&source, &layout, from, from_row, &mut map, &mut stats);
             scanned = source.line_count();
             tail_open = !source.last_line_terminated();
 
             let (full_map, full_stats) = full_scan(&source, &layout);
-            assert_eq!(starts(&map), starts(&full_map), "after {chunk:?}");
+            assert_eq!(
+                starts(&source, &layout, &map),
+                starts(&source, &layout, &full_map),
+                "after {chunk:?}"
+            );
             assert_eq!(stats.row_count, full_stats.row_count);
             assert_eq!(stats.max_line_length, full_stats.max_line_length);
+        }
+    }
+
+    /// Text with far more lines than one checkpoint stride, wrapping to 1 to 4 rows
+    fn long_text(lines: usize) -> String {
+        let mut text = String::new();
+        for i in 0..lines {
+            text.push_str(&"word ".repeat(i * 7 % 4 * 3 + usize::from(i % 5 == 0)));
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    fn lookups_agree_with_a_dense_row_list_across_checkpoints() {
+        let text = long_text(3 * 1024 + 300);
+        let source = InMemorySource::from(text.as_str());
+
+        for wrapping in [true, false] {
+            let layout = RowLayout::new(
+                LineNumbers::Disabled,
+                16,
+                wrapping,
+                source.line_count(),
+                #[cfg(feature = "search")]
+                None,
+            );
+            let (map, stats) = full_scan(&source, &layout);
+
+            // The dense reference: the first row of every line, counted line by line
+            let mut dense = Vec::new();
+            let mut row = 0;
+            for idx in 0..source.line_count() {
+                dense.push(row);
+                row += layout.row_span(&source.line(idx).unwrap(), idx);
+            }
+            assert_eq!(row, stats.row_count);
+            assert_eq!(wrapping, row > source.line_count(), "wrapping spans rows");
+
+            // Every lookup re-wraps up to a stride of lines, so check the lines around the
+            // checkpoints and a sample of the rest
+            let sampled = |line: &usize| line.is_multiple_of(37) || (line + 1) % 1024 <= 2;
+            for (line, &first_row) in dense.iter().enumerate().filter(|(line, _)| sampled(line)) {
+                assert_eq!(map.row_of_line(&source, &layout, line), Some(first_row));
+                // The first and last row of the line both resolve to it
+                assert_eq!(map.line_of_row(&source, &layout, first_row), Some(line));
+                let next = dense.get(line + 1).copied().unwrap_or(stats.row_count);
+                assert_eq!(map.line_of_row(&source, &layout, next - 1), Some(line));
+                assert_eq!(
+                    map.locate_row(&source, &layout, next - 1),
+                    Some((line, first_row))
+                );
+            }
+            assert_eq!(map.row_of_line(&source, &layout, source.line_count()), None);
+            // Rows past the end belong to the last line
+            assert_eq!(
+                map.line_of_row(&source, &layout, stats.row_count + 50),
+                Some(source.line_count() - 1)
+            );
+        }
+    }
+
+    #[test]
+    fn only_every_stride_th_line_is_remembered() {
+        let source = InMemorySource::from(long_text(5000).as_str());
+        let wrapped = RowLayout::new(
+            LineNumbers::Disabled,
+            16,
+            true,
+            source.line_count(),
+            #[cfg(feature = "search")]
+            None,
+        );
+        let (map, _) = full_scan(&source, &wrapped);
+        // Lines 0, 1024, 2048, 3072 and 4096
+        assert_eq!(map.checkpoints(), 5);
+
+        // Truncating at a checkpoint drops it, one line past it keeps it
+        let (mut kept, _) = full_scan(&source, &wrapped);
+        kept.truncate(2049);
+        assert_eq!(kept.checkpoints(), 3);
+        let mut map = map;
+        map.truncate(2048);
+        assert_eq!(map.checkpoints(), 2);
+    }
+
+    #[test]
+    fn row_formatting_uses_the_nearest_checkpoint() {
+        let source = InMemorySource::from(long_text(3000).as_str());
+        let layout = layout(&source, 16, LineNumbers::AlwaysOn);
+        let (map, stats) = full_scan(&source, &layout);
+        let all = format_row_range(&source, &layout, &map, stats.row_count, 0..stats.row_count);
+        assert_eq!(all.len(), stats.row_count);
+
+        // Ranges that start in, before and after later checkpoints
+        for start in [0, 1, 2_500, stats.row_count / 2, stats.row_count - 5] {
+            let part = format_row_range(&source, &layout, &map, stats.row_count, start..start + 40);
+            let end = (start + 40).min(stats.row_count);
+            assert_eq!(part, all[start..end], "from row {start}");
         }
     }
 
@@ -149,7 +260,14 @@ mod scan {
         // and keeps the earlier one
         source.append(" and it wraps too\n");
         let layout = layout_for(&source);
-        scan_lines(&source, &layout, 2, &mut map, &mut stats);
+        scan_lines(
+            &source,
+            &layout,
+            2,
+            stats.last_line_row,
+            &mut map,
+            &mut stats,
+        );
         let (_, full_stats) = full_scan(&source, &layout);
         assert_eq!(stats.search_idx, full_stats.search_idx);
         assert!(stats.search_idx.len() >= 2);

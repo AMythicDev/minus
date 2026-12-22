@@ -310,7 +310,7 @@ impl PagerState {
         #[cfg(feature = "search")]
         self.search_state.search_idx.clear();
 
-        self.scan(0);
+        self.scan(0, 0);
         self.screen.window.invalidate();
         self.screen.header.invalidate();
 
@@ -338,19 +338,18 @@ impl PagerState {
             return;
         }
 
-        let from_line = if self.screen.unterminated > 0 {
-            old_count.saturating_sub(1)
+        // The open last line may have grown, so the scan resumes at it
+        let (from_line, first_row) = if self.screen.unterminated > 0 {
+            (
+                old_count.saturating_sub(1),
+                self.screen.row_count - self.screen.unterminated,
+            )
         } else {
-            old_count
+            (old_count, self.screen.row_count)
         };
-        let first_row = self
-            .lines_to_row_map
-            .get(from_line)
-            .copied()
-            .unwrap_or(self.screen.row_count);
 
         self.screen.line_count = new_count;
-        self.scan(from_line);
+        self.scan(from_line, first_row);
 
         if self.screen.window.end() > first_row {
             self.screen.window.invalidate();
@@ -361,8 +360,9 @@ impl PagerState {
         self.format_prompt();
     }
 
-    /// Scan lines `from_line..` of the source into the row map and the screen's statistics
-    fn scan(&mut self, from_line: usize) {
+    /// Scan lines `from_line..` of the source into the row map and the screen's statistics.
+    /// `from_row` is the display row `from_line` starts at.
+    fn scan(&mut self, from_line: usize, from_row: usize) {
         let layout = RowLayout::new(
             self.line_numbers,
             self.cols,
@@ -374,6 +374,7 @@ impl PagerState {
         let mut stats = ScanStats {
             row_count: self.screen.row_count,
             max_line_length: self.screen.max_line_length,
+            last_line_row: from_row,
             #[cfg(feature = "search")]
             search_idx: std::mem::take(&mut self.search_state.search_idx),
         };
@@ -381,6 +382,7 @@ impl PagerState {
             self.data_source.as_ref(),
             &layout,
             from_line,
+            from_row,
             &mut self.lines_to_row_map,
             &mut stats,
         );
@@ -397,8 +399,7 @@ impl PagerState {
         let count = self.screen.line_count;
         let open = count > 0 && !self.data_source.last_line_terminated();
         self.screen.unterminated = if open {
-            let tail_row = self.lines_to_row_map.get(count - 1).copied();
-            self.screen.row_count - tail_row.unwrap_or(self.screen.row_count)
+            self.screen.row_count - stats.last_line_row
         } else {
             0
         };
@@ -460,17 +461,9 @@ impl PagerState {
     /// Every formatted row, for tests that check the layout of the whole text
     #[cfg(test)]
     pub(crate) fn all_rows(&self) -> Vec<String> {
-        let layout = RowLayout::new(
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            self.screen.line_count,
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        );
         format_row_range(
             self.data_source.as_ref(),
-            &layout,
+            &self.row_layout(),
             &self.lines_to_row_map,
             self.screen.row_count,
             0..self.screen.row_count,
@@ -658,6 +651,30 @@ impl PagerState {
         }
     }
 
+    /// How the current text turns into rows
+    const fn row_layout(&self) -> RowLayout<'_> {
+        RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            self.screen.line_count,
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        )
+    }
+
+    /// The first display row of line `line`, if there is such a line
+    pub(crate) fn row_of_line(&self, line: usize) -> Option<usize> {
+        self.lines_to_row_map
+            .row_of_line(self.data_source.as_ref(), &self.row_layout(), line)
+    }
+
+    /// The line that display row `row` belongs to, if there are any lines
+    pub(crate) fn line_of_row(&self, row: usize) -> Option<usize> {
+        self.lines_to_row_map
+            .line_of_row(self.data_source.as_ref(), &self.row_layout(), row)
+    }
+
     /// Number of display rows occupied by the frozen sticky header.
     ///
     /// Logical lines are mapped through [`LinesRowMap`] so wrapped frozen lines stay
@@ -667,11 +684,7 @@ impl PagerState {
             return 0;
         }
         let row_count = self.screen.formatted_lines_count();
-        let frozen = self
-            .lines_to_row_map
-            .get(self.frozen_lines)
-            .copied()
-            .unwrap_or(row_count);
+        let frozen = self.row_of_line(self.frozen_lines).unwrap_or(row_count);
         frozen.min(row_count).min(self.rows.saturating_sub(1))
     }
 
@@ -717,8 +730,8 @@ impl PagerState {
 
     pub(crate) fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
-        let start_line = self.lines_to_row_map.row_to_line(start.absolute_row)?;
-        let end_line = self.lines_to_row_map.row_to_line(end.absolute_row)?;
+        let start_line = self.line_of_row(start.absolute_row)?;
+        let end_line = self.line_of_row(end.absolute_row)?;
 
         let mut selected: Vec<String> = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
         for line_idx in start_line..=end_line {
@@ -860,7 +873,7 @@ impl PagerState {
             return selection.col;
         }
 
-        let Some(&line_start_row) = self.lines_to_row_map.get(line_idx) else {
+        let Some(line_start_row) = self.row_of_line(line_idx) else {
             return selection.col;
         };
         let row_in_line = selection.absolute_row.saturating_sub(line_start_row);
