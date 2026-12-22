@@ -93,27 +93,9 @@ pub fn handle_event(
                 return;
             }
 
-            let frozen = p.frozen_rows();
-            let content_rows = p.content_rows();
-            let max_upper_mark = p.max_upper_mark();
-            let mut should_redraw = false;
-            let mut selection_y = usize::from(y);
-
-            if content_rows > 0 && selection_y == frozen {
-                let next_upper_mark = p.upper_mark.saturating_sub(1).max(frozen);
-                if next_upper_mark != p.upper_mark {
-                    p.upper_mark = next_upper_mark;
-                    should_redraw = true;
-                }
-                selection_y = frozen;
-            } else if content_rows > 0 && selection_y >= frozen.saturating_add(content_rows) {
-                let next_upper_mark = p.upper_mark.saturating_add(1).min(max_upper_mark);
-                if next_upper_mark != p.upper_mark {
-                    p.upper_mark = next_upper_mark;
-                    should_redraw = true;
-                }
-                selection_y = frozen.saturating_add(content_rows).saturating_sub(1);
-            }
+            let (next_upper_mark, selection_y) = p.viewport().drag_scroll(usize::from(y));
+            let mut should_redraw = next_upper_mark != p.upper_mark;
+            p.upper_mark = next_upper_mark;
 
             #[allow(clippy::cast_possible_truncation)]
             if let Some(selection) = p.selection_from_coordinates(x, selection_y as u16)
@@ -252,7 +234,7 @@ pub fn handle_event(
                 // Ensure there is enough text available after location corresponding to
                 // position_of_next_match so that we can display a pagefull of data. If not,
                 // reduce it so that a pagefull of text can be accommodated.
-                let max_upper = p.max_upper_mark();
+                let max_upper = p.viewport().max_upper_mark();
                 while upper_mark > max_upper && p.search_state.search_mark > 0 {
                     p.search_state.search_mark -= 1;
                     upper_mark = *p

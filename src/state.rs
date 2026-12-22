@@ -17,6 +17,7 @@ use crate::{
         },
     },
     screen::{self, Screen},
+    viewport::Viewport,
 };
 use crossterm::terminal;
 use parking_lot::Mutex;
@@ -485,47 +486,33 @@ impl PagerState {
         frozen.min(row_count).min(self.rows.saturating_sub(1))
     }
 
+    /// Snapshot of the viewport geometry. All scrolling rules live in [`Viewport`]
+    pub(crate) fn viewport(&self) -> Viewport {
+        Viewport {
+            rows: self.rows,
+            frozen: self.frozen_rows(),
+            row_count: self.screen.formatted_lines_count(),
+            upper_mark: self.upper_mark,
+        }
+    }
+
     /// Number of display rows available to scrollable content.
     pub(crate) fn content_rows(&self) -> usize {
-        self.rows
-            .saturating_sub(1)
-            .saturating_sub(self.frozen_rows())
+        self.viewport().content_rows()
     }
 
     /// Largest valid upper mark for the current viewport and frozen header.
     pub(crate) fn max_upper_mark(&self) -> usize {
-        let row_count = self.screen.formatted_lines_count();
-        let frozen = self.frozen_rows();
-        frozen.saturating_add(
-            row_count
-                .saturating_sub(frozen)
-                .saturating_sub(self.content_rows()),
-        )
+        self.viewport().max_upper_mark()
     }
 
     /// Whether `upper_mark` has reached the end of the scrollable content.
     pub(crate) fn is_at_eof(&self, upper_mark: usize) -> bool {
-        let frozen = self.frozen_rows();
-        let max_upper = self.max_upper_mark();
-        max_upper > frozen && upper_mark >= max_upper
+        self.viewport().is_at_eof(upper_mark)
     }
 
     pub(crate) fn selection_from_coordinates(&self, x: u16, y: u16) -> Option<Selection> {
-        let writable_rows = self.rows.saturating_sub(1);
-        let row_count = self.screen.formatted_lines_count();
-        let y = usize::from(y);
-
-        if row_count == 0 || y >= writable_rows {
-            return None;
-        }
-
-        let frozen = self.frozen_rows();
-        let absolute_row = if y < frozen {
-            y
-        } else {
-            self.upper_mark.saturating_add(y - frozen)
-        }
-        .min(row_count - 1);
+        let absolute_row = self.viewport().absolute_row(usize::from(y))?;
         let mut col = usize::from(x).saturating_sub(self.line_number_padding());
         if !self.screen.line_wrapping {
             col = col.saturating_add(self.left_mark);

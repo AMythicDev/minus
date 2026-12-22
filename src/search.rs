@@ -152,8 +152,10 @@ pub struct IncrementalSearchOpts<'a> {
     pub initial_left_mark: usize,
     /// Value of [`PagerState::cols`]
     cols: usize,
-    /// Value of [`PagerState::rows`] - 1 and 0 if rows is 0.
-    writable_rows: usize,
+    /// Rows available to scrollable content: terminal rows minus the prompt and the frozen header
+    content_rows: usize,
+    /// Rows of the sticky header that stay on screen
+    frozen_rows: usize,
 }
 
 impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
@@ -165,7 +167,8 @@ impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
             lines_to_row_map: &ps.lines_to_row_map,
             initial_left_mark: ps.left_mark,
             cols: ps.cols,
-            writable_rows: ps.rows.saturating_sub(1),
+            content_rows: ps.viewport().content_rows(),
+            frozen_rows: ps.frozen_rows(),
         }
     }
 }
@@ -295,16 +298,19 @@ fn preview_line<'a>(
         if match_row_idx.is_none() {
             return;
         }
-        let match_row_idx = match_row_idx.unwrap();
-        let skip_rows = match_row_idx.saturating_sub(row_start);
+        // A match inside the sticky header can't be scrolled to, the view starts right below it
+        let match_row_idx = match_row_idx.unwrap().max(iso.frozen_rows);
+        let skip_rows = match_row_idx
+            .saturating_sub(row_start)
+            .min(formatted_rows.len());
         *upper_mark = Some(match_row_idx);
         visible_lines.extend(formatted_rows.drain(skip_rows..));
     } else {
         visible_lines.append(&mut formatted_rows);
     }
 
-    if visible_lines.len() >= iso.writable_rows {
-        visible_lines.truncate(iso.writable_rows);
+    if visible_lines.len() >= iso.content_rows {
+        visible_lines.truncate(iso.content_rows);
     }
 }
 
@@ -312,7 +318,7 @@ fn incremental_preview<'a>(
     iso: &IncrementalSearchOpts<'a>,
     query: &'a Regex,
 ) -> Option<Vec<Cow<'a, str>>> {
-    if iso.writable_rows == 0 {
+    if iso.content_rows == 0 {
         return None;
     }
 
@@ -321,7 +327,7 @@ fn incremental_preview<'a>(
         .row_to_line(iso.initial_upper_mark)?
         .saturating_sub(1);
 
-    let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.writable_rows);
+    let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.content_rows);
     let mut upper_mark = None;
 
     for (line_idx, line) in iso
@@ -340,7 +346,7 @@ fn incremental_preview<'a>(
             &mut upper_mark,
             false,
         );
-        if visible_lines.len() >= iso.writable_rows {
+        if visible_lines.len() >= iso.content_rows {
             break;
         }
     }
@@ -350,12 +356,12 @@ fn incremental_preview<'a>(
     // We fix this by filling visible_lines by as many rows such that a pageful of data can be
     // displayed.
     if let Some(um) = upper_mark
-        && visible_lines.len() < iso.writable_rows
+        && visible_lines.len() < iso.content_rows
     {
         let start = iso
             .screen
             .formatted_lines_count()
-            .saturating_sub(iso.writable_rows);
+            .saturating_sub(iso.content_rows);
         let to_insert = um.saturating_sub(start);
         let shift = visible_lines.len();
 
@@ -387,10 +393,30 @@ fn incremental_preview<'a>(
                 &mut upper_mark,
                 true,
             );
-            if visible_lines.len() >= iso.writable_rows {
+            if visible_lines.len() >= iso.content_rows {
                 break;
             }
         }
+    }
+
+    // A match inside the header is clamped to the first content row, which can leave the wrapped
+    // search pass with nothing after it. Show the following rows as they are.
+    // shortcut: only done with a header so the no-header preview stays as it was; those rows are
+    // not search-highlighted
+    if let Some(um) = upper_mark
+        && iso.frozen_rows > 0
+        && visible_lines.len() < iso.content_rows
+    {
+        let missing = iso.content_rows - visible_lines.len();
+        let next = um + visible_lines.len();
+        visible_lines.extend(
+            iso.screen
+                .formatted_lines
+                .iter()
+                .skip(next)
+                .take(missing)
+                .map(|r| Cow::Borrowed(r.as_str())),
+        );
     }
 
     if upper_mark.is_some() {
@@ -436,6 +462,7 @@ where
         display::write_text_checked(
             out,
             &screen.formatted_lines,
+            iso.frozen_rows,
             initial_upper_mark,
             so.rows.into(),
             so.cols.into(),
@@ -462,11 +489,19 @@ where
         return Ok(());
     };
 
-    // Draw the incrementally searched lines from upper mark
+    // Draw the sticky header followed by the incrementally searched lines
+    let rows: Vec<Cow<str>> = screen
+        .formatted_lines
+        .iter()
+        .take(iso.frozen_rows)
+        .map(|r| Cow::Borrowed(r.as_str()))
+        .chain(visible_lines)
+        .collect();
     display::write_text_checked(
         out,
-        &visible_lines,
-        0,
+        &rows,
+        iso.frozen_rows,
+        iso.frozen_rows,
         so.rows.into(),
         so.cols.into(),
         iso.screen.line_wrapping,
@@ -1360,6 +1395,73 @@ eros.",
                     )
                 );
             }
+        }
+    }
+
+    mod incremental_preview_header {
+        use crate::{
+            PagerState,
+            search::{SearchMode, SearchOpts, run_incremental_search},
+        };
+        use regex::Regex;
+
+        /// 20 lines "line00".."line19", 7 rows (6 writable), first line frozen
+        fn preview(query: &str, frozen_lines: usize, initial_upper_mark: usize) -> String {
+            let mut ps = PagerState::new().unwrap();
+            ps.rows = 7;
+            ps.frozen_lines = frozen_lines;
+            ps.search_state.search_mode = SearchMode::Forward;
+            ps.screen.orig_text = (0..20).fold(String::new(), |t, i| t + &format!("line{i:02}\n"));
+            ps.reformat_display();
+            ps.upper_mark = initial_upper_mark;
+
+            let mut so = SearchOpts::from(&ps);
+            so.compiled_regex = Some(Regex::new(query).unwrap());
+            let mut out = Vec::new();
+            run_incremental_search(&mut out, &so, |_| true).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+
+        fn rows(out: &str) -> Vec<&str> {
+            Regex::new(r"line\d\d")
+                .unwrap()
+                .find_iter(out)
+                .map(|m| m.as_str())
+                .collect()
+        }
+
+        #[test]
+        fn header_stays_while_previewing() {
+            // 1 header row + 5 content rows starting at the match
+            assert_eq!(
+                rows(&preview("line10", 1, 1)),
+                ["line00", "line10", "line11", "line12", "line13", "line14"]
+            );
+        }
+
+        #[test]
+        fn no_header_unchanged() {
+            assert_eq!(
+                rows(&preview("line10", 0, 0)),
+                ["line10", "line11", "line12", "line13", "line14", "line15"]
+            );
+        }
+
+        #[test]
+        fn match_inside_header_starts_below_it() {
+            assert_eq!(
+                rows(&preview("line00", 2, 2)),
+                ["line00", "line01", "line02", "line03", "line04", "line05"]
+            );
+        }
+
+        #[test]
+        fn header_stays_when_no_incremental_match() {
+            // A query without matches resets the screen to how it looked before searching
+            assert_eq!(
+                rows(&preview("zzz", 1, 5)),
+                ["line00", "line05", "line06", "line07", "line08", "line09"]
+            );
         }
     }
 }

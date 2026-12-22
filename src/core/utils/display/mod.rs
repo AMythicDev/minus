@@ -6,10 +6,15 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 
-use std::{cmp::Ordering, convert::TryInto, fmt::Display, io::Write};
+use std::{convert::TryInto, fmt::Display, io::Write};
 
 use super::term;
-use crate::{LineNumbers, PagerState, error::MinusError, minus_core};
+use crate::{
+    LineNumbers, PagerState,
+    error::MinusError,
+    minus_core,
+    viewport::{ScrollAction, ScrollDir, Viewport},
+};
 
 /// How should the incoming text be drawn on the screen
 #[derive(Debug, PartialEq, Eq)]
@@ -32,101 +37,44 @@ pub fn draw_for_change(
     ps: &mut PagerState,
     new_upper_mark: &mut usize,
 ) -> Result<(), MinusError> {
-    let line_count = ps.screen.formatted_lines_count();
+    let plan = ps.viewport().plan_scroll(*new_upper_mark);
+    *new_upper_mark = plan.mark;
 
-    // With a sticky header the scroll region excludes the frozen lines, which
-    // makes the partial scroll optimization below incorrect. Fall back to a full
-    // redraw, which renders the frozen header followed by the scrolled content.
-    let frozen = ps.frozen_rows();
-    if frozen > 0 {
-        *new_upper_mark = (*new_upper_mark).clamp(frozen, ps.max_upper_mark());
-        if *new_upper_mark == ps.upper_mark {
-            return Ok(());
+    let (dir, by, (start, end)) = match plan.action {
+        ScrollAction::Unchanged => return Ok(()),
+        // With a sticky header the scroll region excludes the frozen lines, which makes the
+        // partial scroll optimization incorrect. A full redraw renders the frozen header
+        // followed by the scrolled content.
+        ScrollAction::Redraw => {
+            ps.upper_mark = plan.mark;
+            return draw_full(out, ps);
         }
-        ps.upper_mark = *new_upper_mark;
-        return draw_full(out, ps);
-    }
+        ScrollAction::Scroll { dir, by, draw } => (dir, by, draw),
+    };
 
-    // Reduce one row for prompt/messages
-    //
-    // NOTE This should be the value of rows that should be used throughout this function.
-    // Don't use PagerState::rows, it might lead to wrong output
-    let writable_rows = ps.rows.saturating_sub(1);
-
-    // Calculate the lower_bound for current and new upper marks
-    // by adding either the rows or line_count depending on the minimality
-    let lower_bound = ps.upper_mark.saturating_add(writable_rows.min(line_count));
-    let mut new_lower_bound = new_upper_mark.saturating_add(writable_rows.min(line_count));
-
-    // If the lower_bound is greater than the available line count, we set it to such a value
-    // so that the last page can be displayed entirely, i.e never scroll past the last line
-    if new_lower_bound > line_count {
-        *new_upper_mark = line_count.saturating_sub(writable_rows);
-        new_lower_bound = line_count;
-    }
-
-    let delta = new_upper_mark.abs_diff(ps.upper_mark);
-    // Sometimes the value of delta is too large that we can rather use the value of the writable rows to
-    // achieve the same effect with better performance. This means that we have draw to less lines to the terminal
-    //
-    // Think of it like this:-
-    // Let's say the current upper mark is at 100 and writable rows is 25. Now if there is a jump of 200th line,
-    // then instead of writing 100 lines, we can just jump to the 200 line and display the next 25 lines from there on.
-    //
-    // Hence here we can take the minimum of the delta or writable rows for displaying
-    //
-    // NOTE that the large delta case may not always be true in case of scrolling down. Actually this method produces
-    // wrong output if this is not the case hence we still rely on using lower bounds method. But for scrolling up, we
-    // need this value whatever the value of delta be.
-    let normalized_delta = delta.min(writable_rows);
-
-    let (start, end) = match (*new_upper_mark).cmp(&ps.upper_mark) {
-        Ordering::Greater => {
-            // Scroll down `normalized_delta` lines, and put the cursor one line above, where the old prompt would present.
+    match dir {
+        ScrollDir::Down => {
+            // Scroll down `by` lines, and put the cursor one line above, where the old prompt would present.
             // Clear it off and start displaying new dta.
-            queue!(
-                out,
-                crossterm::terminal::ScrollUp(normalized_delta.try_into().unwrap())
-            )?;
+            queue!(out, crossterm::terminal::ScrollUp(by.try_into().unwrap()))?;
             term::move_cursor(
                 out,
                 0,
-                ps.rows
-                    .saturating_sub(normalized_delta + 1)
-                    .try_into()
-                    .unwrap(),
+                ps.rows.saturating_sub(by + 1).try_into().unwrap(),
                 false,
             )?;
             queue!(out, Clear(ClearType::CurrentLine))?;
-
-            if delta < writable_rows {
-                (lower_bound, new_lower_bound)
-            } else {
-                (
-                    *new_upper_mark,
-                    new_upper_mark.saturating_add(normalized_delta),
-                )
-            }
         }
-        Ordering::Less => {
-            execute!(
-                out,
-                crossterm::terminal::ScrollDown(normalized_delta.try_into().unwrap())
-            )?;
+        ScrollDir::Up => {
+            execute!(out, crossterm::terminal::ScrollDown(by.try_into().unwrap()))?;
             term::move_cursor(out, 0, 0, false)?;
-
-            (
-                *new_upper_mark,
-                new_upper_mark.saturating_add(normalized_delta),
-            )
         }
-        Ordering::Equal => return Ok(()),
-    };
+    }
 
     let lines = ps.render_rows_for_display(start, end);
     write_raw_lines(out, &lines, Some("\r"))?;
 
-    ps.upper_mark = *new_upper_mark;
+    ps.upper_mark = plan.mark;
 
     if ps.show_prompt {
         super::display::write_prompt(out, &ps.displayed_prompt, ps.rows.try_into().unwrap())?;
@@ -235,7 +183,8 @@ pub fn draw_append_text<L: Display + AsRef<str>>(
 pub fn write_text_checked<L: Display + AsRef<str>>(
     out: &mut impl Write,
     lines: &[L],
-    mut upper_mark: usize,
+    frozen: usize,
+    upper_mark: usize,
     rows: usize,
     cols: usize,
     line_wrapping: bool,
@@ -243,59 +192,46 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
     line_numbers: LineNumbers,
     total_line_count: usize,
 ) -> Result<(), MinusError> {
-    let line_count = lines.len();
-
-    // Reduce one row for prompt/messages
-    let writable_rows = rows.saturating_sub(1);
-
-    // Calculate the lower_mark by adding either the rows or line_count depending
-    // on the minimality
-    let mut lower_mark = upper_mark.saturating_add(writable_rows.min(line_count));
-
-    // If the lower_bound is greater than the available line count, we set it to such a value
-    // so that the last page can be displayed entirely, i.e never scroll past the last line
-    if lower_mark > line_count {
-        upper_mark = line_count.saturating_sub(writable_rows);
-        lower_mark = upper_mark.saturating_add(writable_rows.min(line_count));
-    }
-
-    let display_lines = &lines[upper_mark..lower_mark];
+    let vp = Viewport {
+        rows,
+        frozen: frozen.min(lines.len()),
+        row_count: lines.len(),
+        upper_mark,
+    };
+    let upper_mark = vp.clamp(upper_mark);
+    let lower_mark = upper_mark
+        .saturating_add(vp.content_rows())
+        .min(vp.row_count);
 
     term::move_cursor(out, 0, 0, false)?;
     term::clear_entire_screen(out, false)?;
 
-    write_lines(
-        out,
-        display_lines,
-        cols,
-        line_wrapping,
-        left_mark,
-        line_numbers.is_on(),
-        total_line_count,
-    )
+    for display_lines in [&lines[..vp.frozen], &lines[upper_mark..lower_mark]] {
+        write_lines(
+            out,
+            display_lines,
+            cols,
+            line_wrapping,
+            left_mark,
+            line_numbers.is_on(),
+            total_line_count,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
-    let line_count = ps.screen.formatted_lines_count();
-
-    // Number of rows frozen at the top of the screen (sticky header)
-    let frozen = ps.frozen_rows();
-
-    // Reduce one row for prompt/messages and the frozen rows for the header
-    let writable_rows = ps.content_rows();
+    let vp = ps.viewport();
 
     // Clamp the upper mark into the scrollable content region
-    let max_upper = ps.max_upper_mark();
-    if ps.upper_mark < frozen {
-        ps.upper_mark = frozen;
-    }
-    if ps.upper_mark > max_upper {
-        ps.upper_mark = max_upper;
-    }
+    ps.upper_mark = vp.clamp(ps.upper_mark);
 
-    let lower_mark = ps.upper_mark.saturating_add(writable_rows).min(line_count);
+    let lower_mark = ps
+        .upper_mark
+        .saturating_add(vp.content_rows())
+        .min(vp.row_count);
 
-    let header_lines = ps.render_rows_for_display(0, frozen);
+    let header_lines = ps.render_rows_for_display(0, vp.frozen);
     write_raw_lines(out, &header_lines, Some("\r"))?;
 
     let content_lines = ps.render_rows_for_display(ps.upper_mark, lower_mark);
