@@ -188,6 +188,50 @@ fn test_kb_nav() {
 }
 
 #[test]
+fn test_kb_nav_content_rows_with_frozen_header() {
+    let mut pager = PagerState::new().unwrap();
+    pager.rows = 10;
+    pager.screen.orig_text = (0..30).fold(String::new(), |mut text, i| {
+        use std::fmt::Write as _;
+        let _ = writeln!(text, "line {i}");
+        text
+    });
+    pager.reformat_display();
+    pager.frozen_lines = 2;
+    pager.upper_mark = 10;
+    // rows - prompt - frozen = 10 - 1 - 2 = 7 content rows, half page = 3
+    let key = |code, modifiers| {
+        Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })
+    };
+
+    assert_eq!(
+        handle_input(key(KeyCode::PageDown, KeyModifiers::NONE), &pager),
+        Some(InputEvent::UpdateUpperMark(17))
+    );
+    assert_eq!(
+        handle_input(key(KeyCode::PageUp, KeyModifiers::NONE), &pager),
+        Some(InputEvent::UpdateUpperMark(3))
+    );
+    assert_eq!(
+        handle_input(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &pager),
+        Some(InputEvent::UpdateUpperMark(13))
+    );
+    assert_eq!(
+        handle_input(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &pager),
+        Some(InputEvent::UpdateUpperMark(7))
+    );
+    assert_eq!(
+        handle_input(key(KeyCode::Char(' '), KeyModifiers::NONE), &pager),
+        Some(InputEvent::UpdateUpperMark(17))
+    );
+}
+
+#[test]
 fn test_restore_prompt() {
     let mut pager = PagerState::new().unwrap();
     pager.message = Some("Prompt message".to_string());

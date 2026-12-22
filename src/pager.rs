@@ -122,11 +122,16 @@ impl Pager {
         Ok(self.tx.send(Command::SetLineNumbers(l))?)
     }
 
-    /// Set the number of lines at the top of the output that stay fixed while
-    /// the remaining content scrolls beneath them.
+    /// Set the number of logical lines at the top of the output that stay fixed
+    /// while the remaining content scrolls beneath them.
     ///
     /// This is useful for keeping a header row (or rows) visible while scrolling
     /// through long output, similar to a sticky table header.
+    ///
+    /// Each logical line is frozen as a whole, so a wrapped line keeps all of its
+    /// display rows in the header. The effective header is capped at the terminal
+    /// height minus the prompt row; requesting more lines than fit, or more lines
+    /// than the output contains, freezes as many lines as fit.
     ///
     /// Note that when `n > 0` scrolling falls back to a full redraw instead of
     /// the incremental partial-scroll optimization, because the frozen region
