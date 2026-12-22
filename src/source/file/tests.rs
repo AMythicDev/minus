@@ -286,6 +286,68 @@ fn background_thread_indexes_and_follows() {
 }
 
 #[test]
+fn open_has_the_first_page_ready_without_waiting() {
+    let text = random_text(20_000);
+    assert!(text.len() > 4 * super::CHUNK);
+    let file = TempFile::new(text.as_bytes());
+
+    let src = FileSource::open(&file.0).unwrap();
+    // No waiting: whatever the thread has done meanwhile, at least the first chunk is indexed
+    let in_first_chunk = text.as_bytes()[..super::CHUNK]
+        .split(|&byte| byte == b'\n')
+        .count()
+        - 1;
+    assert!(src.line_count() > in_first_chunk);
+    let expected: Vec<_> = text.lines().take(in_first_chunk).collect();
+    assert_eq!(src.lines(0..in_first_chunk).collect::<Vec<_>>(), expected);
+
+    // And the rest follows
+    wait_for(|| src.line_count() == text.lines().count());
+}
+
+#[test]
+fn a_bounded_step_stops_early_and_the_next_one_resumes() {
+    let text = random_text(20_000);
+    let file = TempFile::new(text.as_bytes());
+    let src = FileSource::new(&file.0, false).unwrap();
+
+    assert!(src.shared.step_bounded(1).unwrap());
+    // Whole chunks are read, so it stops after the first one
+    let first = src.line_count();
+    assert!(first > 0 && first < text.lines().count());
+
+    src.shared.step().unwrap();
+    assert_eq!(lines(&src), text.lines().collect::<Vec<_>>());
+}
+
+#[test]
+fn readers_are_not_blocked_while_the_file_is_indexed() {
+    // Index in the background while another thread keeps reading lines: every read gets the
+    // file lock between two chunks, so none of them waits for the whole pass
+    let text = random_text(300_000);
+    assert!(text.len() > 10_000_000);
+    let file = TempFile::new(text.as_bytes());
+    let src = FileSource::new(&file.0, false).unwrap();
+    src.shared.step_bounded(1).unwrap();
+
+    std::thread::scope(|scope| {
+        let indexer = scope.spawn(|| src.shared.step().unwrap());
+        let mut slowest = Duration::ZERO;
+        let mut reads = 0;
+        while !indexer.is_finished() {
+            let start = Instant::now();
+            assert!(src.line(0).is_some());
+            slowest = slowest.max(start.elapsed());
+            reads += 1;
+        }
+        indexer.join().unwrap();
+        assert!(reads > 10, "the reader made {reads} reads");
+        // Generous: a read waits for at most one chunk, never for the whole pass
+        assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    });
+}
+
+#[test]
 fn dropping_stops_the_thread() {
     let file = TempFile::new(b"a\n");
     let src = FileSource::open(&file.0).unwrap();

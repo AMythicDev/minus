@@ -87,8 +87,12 @@ impl Shared {
     /// Returns whether any progress was made. A file that became shorter than the index is
     /// indexed again from its start.
     fn step(&self) -> io::Result<bool> {
-        let mut file = self.file.lock();
-        let file_len = file.metadata()?.len();
+        self.step_bounded(u64::MAX)
+    }
+
+    /// Like [`step`](Self::step), but stops once about `limit` bytes have been indexed
+    fn step_bounded(&self, limit: u64) -> io::Result<bool> {
+        let file_len = self.file.lock().metadata()?.len();
         let mut indexed = self.index.read().len;
         let truncated = file_len < indexed;
         if truncated {
@@ -98,16 +102,23 @@ impl Shared {
         let mut progressed = truncated;
 
         let mut buf = vec![0; CHUNK];
-        file.seek(SeekFrom::Start(indexed))?;
-        while !self.stop.load(Ordering::Relaxed) {
-            let read = file.read(&mut buf)?;
+        let mut read_total = 0;
+        while read_total < limit && !self.stop.load(Ordering::Relaxed) {
+            // The file is only locked for one read at a time, so whoever is reading lines is
+            // not kept waiting for the whole pass. Readers move the file position, so seek
+            // every time.
+            let read = {
+                let mut file = self.file.lock();
+                file.seek(SeekFrom::Start(indexed + read_total))?;
+                file.read(&mut buf)?
+            };
             if read == 0 {
                 break;
             }
             self.index.write().extend(&buf[..read]);
+            read_total += read as u64;
             progressed = true;
         }
-        drop(file);
         Ok(progressed)
     }
 }
@@ -128,6 +139,10 @@ pub struct FileSource {
 impl FileSource {
     /// Open `path` and start indexing it in the background
     ///
+    /// The start of the file is indexed before this returns, so the first page is there
+    /// immediately and a huge file doesn't have to be indexed before it can be shown. The
+    /// rest of the file is indexed in the background.
+    ///
     /// # Errors
     /// Returns an error if the file cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -142,6 +157,9 @@ impl FileSource {
         });
 
         if follow {
+            // shortcut: an error here is left for the thread below, which tries again
+            let _ = shared.step_bounded(CHUNK as u64);
+
             let shared = shared.clone();
             thread::spawn(move || {
                 while !shared.stop.load(Ordering::Relaxed) {
