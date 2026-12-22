@@ -456,36 +456,53 @@ pub fn handle_io_command(
             drop(active);
             cvar.notify_one();
 
-            // If we only have compiled regex cached, use that otherwise compile the original
-            // string query if its not empty
-            p.search_state.search_term = if search_result.compiled_regex.is_some() {
-                search_result.compiled_regex
-            } else if !search_result.string.is_empty() {
-                let compiled_regex = regex::Regex::new(&search_result.string).ok();
-                if compiled_regex.is_none() {
-                    command_queue.push_back(Command::SendMessage(
-                        "Invalid regular expression. Press Enter".to_string(),
-                    ));
-                    return Ok(());
-                }
-                compiled_regex
-            } else {
-                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-                return Ok(());
-            };
-
-            p.reformat_display();
-            p.upper_mark = *p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-                .unwrap();
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+            apply_search_query(search_result, p, command_queue);
         }
     }
     Ok(())
+}
+
+/// Apply a search query read by [`search::fetch_input`] to the pager state
+///
+/// Compiles the query, finds its matches and moves the view to the current match.
+#[cfg(feature = "search")]
+fn apply_search_query(
+    search_result: search::FetchInputResult,
+    p: &mut PagerState,
+    command_queue: &mut CommandQueue,
+) {
+    // If we only have compiled regex cached, use that otherwise compile the original
+    // string query if its not empty
+    p.search_state.search_term = if search_result.compiled_regex.is_some() {
+        search_result.compiled_regex
+    } else if !search_result.string.is_empty() {
+        let compiled_regex = regex::Regex::new(&search_result.string).ok();
+        if compiled_regex.is_none() {
+            command_queue.push_back(Command::SendMessage(
+                "Invalid regular expression. Press Enter".to_string(),
+            ));
+            return;
+        }
+        compiled_regex
+    } else {
+        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        return;
+    };
+
+    p.reformat_display();
+    // If the query matched nothing, keep the current view and tell the user instead of jumping
+    if let Some(&upper_mark) = p
+        .search_state
+        .search_idx
+        .iter()
+        .nth(p.search_state.search_mark)
+    {
+        p.upper_mark = upper_mark;
+    } else {
+        command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
+    }
+    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
 }
 
 #[cfg(test)]
@@ -914,6 +931,70 @@ mod tests {
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn search_query_moves_to_first_match() {
+        use crate::search::FetchInputResult;
+
+        let mut ps = PagerState::new().unwrap();
+        let mut command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::AppendData("alpha\nbeta\ngamma\n".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        command_queue = CommandQueue::new_zero();
+
+        super::apply_search_query(
+            FetchInputResult {
+                string: "gamma".to_string(),
+                compiled_regex: None,
+            },
+            &mut ps,
+            &mut command_queue,
+        );
+
+        assert_eq!(ps.upper_mark, 2);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn search_query_without_match_does_not_panic() {
+        use crate::search::FetchInputResult;
+
+        let mut ps = PagerState::new().unwrap();
+        let mut command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::AppendData("alpha\nbeta\ngamma\n".to_string()),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        command_queue = CommandQueue::new_zero();
+        ps.upper_mark = 1;
+
+        super::apply_search_query(
+            FetchInputResult {
+                string: "delta".to_string(),
+                compiled_regex: None,
+            },
+            &mut ps,
+            &mut command_queue,
+        );
+
+        assert!(ps.search_state.search_idx.is_empty());
+        assert_eq!(ps.upper_mark, 1);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::SendMessage("Pattern not found".to_string()))
         );
     }
 }
