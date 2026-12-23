@@ -10,7 +10,7 @@ use parking_lot::{Condvar, Mutex};
 use super::CommandQueue;
 use super::commands::{Command, IoCommand};
 use super::utils::display;
-use crate::{ExitStrategy, minus_core::commands::InputType};
+use crate::minus_core::commands::InputType;
 #[cfg(feature = "search")]
 use crate::search;
 use crate::{PagerState, error::MinusError, hooks::Hook, input::InputEvent};
@@ -172,7 +172,6 @@ pub fn handle_event(
         }
         #[cfg(feature = "search")]
         Command::UserInput(InputEvent::Search(m)) => {
-            p.search_mode = m;
             p.search_state.search_mode = m;
             command_queue.push_back(Command::Io(IoCommand::FetchSearchQuery));
         }
@@ -212,21 +211,6 @@ pub fn handle_event(
         Command::SetFrozenLines(n) => {
             p.frozen_lines = n;
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        }
-        Command::SetExitStrategy(es) => {
-            p.hooks.remove_callback(Hook::PostPagerExit, 1);
-            if es == ExitStrategy::ProcessQuit {
-                p.hooks.add_callback(
-                    Hook::PostPagerExit,
-                    1,
-                    Box::new(|_| {
-                        std::process::exit(1);
-                    }),
-                );
-            } else {
-                p.hooks
-                    .add_callback(Hook::PostPagerExit, 1, Box::new(|_| {}));
-            }
         }
         Command::LineWrapping(lw) => {
             p.screen.line_wrapping = lw;

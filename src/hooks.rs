@@ -25,8 +25,9 @@ pub enum Hook {
     PrePagerExit,
     /// Fired after the terminal UI is cleared up and main screen is restored.
     ///
-    /// For this hook, start your IDs from 2 because 1 is occupied for the
-    /// [`ExitStrategy`](crate::ExitStrategy).
+    /// For this hook, start your IDs from 2 because 1 is occupied by the default hook that exits
+    /// the process. Remove it with [`Pager::remove_hook`](crate::Pager::remove_hook) to keep the
+    /// application running after the pager quits.
     PostPagerExit,
 }
 

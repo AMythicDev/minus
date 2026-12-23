@@ -1,7 +1,7 @@
 //! Proivdes the [Pager] type
 
 use crate::{
-    ExitStrategy, LineNumbers, OutputSink,
+    LineNumbers, OutputSink,
     error::MinusError,
     hooks::{Hook, HookCallback},
     input::{InputEvent, definitions, hashed_event_register::EventWrapper},
@@ -188,29 +188,6 @@ impl Pager {
         Ok(self.tx.send(Command::SendMessage(text))?)
     }
 
-    /// Set the default exit strategy.
-    ///
-    /// This controls how the pager will behave when the user presses `q` or `Ctrl+C`.
-    /// See [`ExitStrategy`] for available options
-    ///
-    /// # Errors
-    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
-    /// could not be sent to the receiver
-    ///
-    /// ```
-    /// use minus::{Pager, ExitStrategy};
-    ///
-    /// let pager = Pager::new();
-    /// pager.set_exit_strategy(ExitStrategy::ProcessQuit).expect("Failed to communicate with the pager");
-    /// ```
-    #[deprecated(
-        since = "5.7.0",
-        note = "Add a callback for [`PostPagerExit`](crate::hooks::Hook::PostPagerExit) hook. See [`hooks`](crate::hooks) for more info."
-    )]
-    pub fn set_exit_strategy(&self, es: ExitStrategy) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::SetExitStrategy(es))?)
-    }
-
     /// Set whether to display pager if there's less data than
     /// available screen height
     ///
@@ -363,13 +340,11 @@ impl Pager {
     where
         C: Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     {
-        Ok(self
-            .tx
-            .send(Command::AddInputBinding(
-                InputType::Resize,
-                Cow::Borrowed(""),
-                Box::new(cb),
-            ))?)
+        Ok(self.tx.send(Command::AddInputBinding(
+            InputType::Resize,
+            Cow::Borrowed(""),
+            Box::new(cb),
+        ))?)
     }
 
     /// Map all events that fail to match any other binding to a callback
@@ -390,13 +365,11 @@ impl Pager {
     where
         C: Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     {
-        Ok(self
-            .tx
-            .send(Command::AddInputBinding(
-                InputType::Wild,
-                Cow::Borrowed(""),
-                Box::new(cb),
-            ))?)
+        Ok(self.tx.send(Command::AddInputBinding(
+            InputType::Wild,
+            Cow::Borrowed(""),
+            Box::new(cb),
+        ))?)
     }
 
     /// Clear key bindings

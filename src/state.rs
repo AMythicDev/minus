@@ -231,15 +231,6 @@ pub struct PagerState {
     ///
     /// A value of `0` disables the sticky header and keeps the default behaviour.
     pub frozen_lines: usize,
-    /// Direction of search
-    ///
-    /// See [`SearchMode`] for available options
-    ///
-    /// **WARNING: This item has been deprecated in favour of [`SearchState::search_mode`] availlable
-    /// by the [`PagerState::search_state`] field. Any new code should prefer using it instead of this one.**
-    #[cfg(feature = "search")]
-    #[cfg_attr(docsrs, cfg(feature = "search"))]
-    pub search_mode: SearchMode,
     /// Available rows in the terminal
     pub rows: usize,
     /// Available columns in the terminal
@@ -338,7 +329,6 @@ impl PagerState {
             #[cfg(feature = "static_output")]
             run_no_overflow: false,
             #[cfg(feature = "search")]
-            search_mode: SearchMode::default(),
             #[cfg(feature = "search")]
             search_state: SearchState::default(),
             // Just to be safe in tests, keep at 1x1 size

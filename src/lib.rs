@@ -284,25 +284,6 @@ pub type ExitCallbacks = Vec<Box<dyn FnMut() + Send + Sync + 'static>>;
 /// Result type returned by most minus's functions
 type Result<T = (), E = MinusError> = std::result::Result<T, E>;
 
-/// Behaviour that happens when the pager is exited
-#[derive(PartialEq, Clone, Debug, Eq)]
-pub enum ExitStrategy {
-    /// Kill the entire application immediately.
-    ///
-    /// This is the preferred option if paging is the last thing you do. For example,
-    /// the last thing you do in your program is reading from a file or a database and
-    /// paging it concurrently
-    ///
-    /// **This is the default strategy.**
-    ProcessQuit,
-    /// Kill the pager only.
-    ///
-    /// This is the preferred option if you want to do more stuff after exiting the pager. For example,
-    /// if you've file system locks or you want to close database connectiions after
-    /// the pager has done i's job, you probably want to go for this option
-    PagerQuit,
-}
-
 /// Enum indicating whether to display the line numbers or not.
 ///
 /// Note that displaying line numbers may be less performant than not doing it.

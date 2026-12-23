@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt::Debug;
 
 use crate::{
-    ExitStrategy, LineNumbers, OutputSink,
+    LineNumbers, OutputSink,
     hooks::{Hook, HookCallback},
     input::{self, InputEvent, hashed_event_register::EventWrapper},
     source::DataSource,
@@ -62,7 +62,6 @@ pub enum Command {
     SetOutputSink(Box<dyn OutputSink>),
 
     // Configuration options
-    SetExitStrategy(ExitStrategy),
     AddExitCallback(Box<dyn FnMut() + Send + Sync + 'static>),
     AddHook(Hook, u64, HookCallback),
     RemoveHook(Hook, u64),
@@ -87,7 +86,6 @@ impl PartialEq for Command {
             (Self::SetLineNumbers(d1), Self::SetLineNumbers(d2)) => d1 == d2,
             (Self::SetFrozenLines(d1), Self::SetFrozenLines(d2)) => d1 == d2,
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
-            (Self::SetExitStrategy(d1), Self::SetExitStrategy(d2)) => d1 == d2,
             #[cfg(feature = "static_output")]
             (Self::SetRunNoOverflow(d1), Self::SetRunNoOverflow(d2)) => d1 == d2,
             (Self::AddExitCallback(_), Self::AddExitCallback(_))
@@ -116,7 +114,6 @@ impl Debug for Command {
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
             Self::SetFrozenLines(n) => write!(f, "SetFrozenLines({n})"),
             Self::LineWrapping(lw) => write!(f, "LineWrapping({lw:?})"),
-            Self::SetExitStrategy(es) => write!(f, "SetExitStrategy({es:?})"),
             Self::ShowPrompt(show) => write!(f, "ShowPrompt({show:?})"),
             #[cfg(feature = "search")]
             Self::SetIncrementalSearchCondition(_) => write!(f, "IncrementalSearchCondition"),

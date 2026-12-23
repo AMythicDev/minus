@@ -52,11 +52,11 @@
 //! ```
 
 use crate::cursor::ViewCursor;
+use crate::error::MinusError;
 use crate::minus_core::utils::{display, term};
 use crate::screen::{RowLayout, Screen, rows_from};
 use crate::source::DataSource;
 use crate::{LineNumbers, PagerState};
-use crate::error::MinusError;
 use crossterm::{
     cursor,
     style::Attribute,
@@ -82,7 +82,6 @@ static ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("[\\u001b\\u009b]\\[[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]")
         .unwrap()
 });
-
 
 #[derive(Clone, Copy, Debug, Default, Eq)]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]

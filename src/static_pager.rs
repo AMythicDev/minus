@@ -24,6 +24,7 @@ use crate::{Pager, error::MinusError};
 /// # Errors
 /// The function will return with an error if it encounters a error during paging.
 #[cfg_attr(docsrs, doc(cfg(feature = "static_output")))]
+#[allow(clippy::needless_pass_by_value)] // taken by value so the pager is gone once paging ends
 pub fn page_all(pager: Pager) -> Result<(), MinusError> {
     init::init_core(&pager, crate::RunMode::Static)
 }
