@@ -1,4 +1,5 @@
-//! Drawing rows from a view position, and the background pass over the whole text.
+//! How lines turn into display rows: the [`RowLayout`], drawing rows from a view position, and
+//! the background pass over the whole text.
 //!
 //! minus never holds the formatted text and never needs to know how many display rows it has:
 //! * [`rows_from`] formats just the rows that start at a [`ViewCursor`], reading only the lines
@@ -16,8 +17,6 @@ use std::ops::Range;
 #[cfg(feature = "search")]
 use regex::Regex;
 
-#[cfg(feature = "search")]
-use super::format_search_rows;
 use super::{format_line, is_single_row};
 use crate::{LineNumbers, cursor::ViewCursor, minus_core, source::DataSource};
 
@@ -29,7 +28,7 @@ pub struct RowLayout<'a> {
     pub line_wrapping: bool,
     /// Number of lines the layout is computed for. It sets the width of the line number gutter
     /// and bounds the lines that are read, so a source that grows meanwhile can't make the
-    /// scan and the window disagree.
+    /// scan and the screen disagree.
     pub line_count: usize,
     #[cfg(feature = "search")]
     pub search_term: Option<&'a Regex>,
@@ -111,8 +110,8 @@ impl RowLayout<'_> {
             self.cols,
             self.line_wrapping,
         );
-        for (row, (_, is_match)) in format_search_rows(rows, Some(term)).enumerate() {
-            if is_match {
+        for (row, formatted) in rows.enumerate() {
+            if formatted.is_match(term) {
                 matches.push(ViewCursor { line: idx, row });
             }
         }
@@ -139,7 +138,7 @@ impl RowLayout<'_> {
             self.line_wrapping,
         );
         #[cfg(feature = "search")]
-        let rows = format_search_rows(rows, self.search_term).map(|(row, _)| row);
+        let rows = rows.map(|row| row.highlighting(self.search_term));
 
         let mut count = 0;
         for (i, row) in rows.enumerate() {

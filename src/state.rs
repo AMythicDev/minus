@@ -15,7 +15,6 @@ use crate::{
     },
     screen::{RowLayout, ScanStats, Screen, rows_from, scan_range},
     source::{DataSource, InMemorySource},
-    viewport::Viewport,
 };
 use crossterm::terminal;
 use parking_lot::Mutex;
@@ -901,17 +900,32 @@ impl PagerState {
         rows.min(cap)
     }
 
-    /// Snapshot of the viewport geometry. All scrolling rules live in [`Viewport`]
-    pub(crate) fn viewport(&self) -> Viewport {
-        Viewport {
-            rows: self.rows,
-            frozen: self.frozen_rows(),
-        }
+    /// Terminal rows above the prompt
+    pub(crate) const fn writable_rows(&self) -> usize {
+        self.rows.saturating_sub(1)
     }
 
     /// Number of display rows available to scrollable content.
     pub(crate) fn content_rows(&self) -> usize {
-        self.viewport().content_rows()
+        self.writable_rows().saturating_sub(self.frozen_rows())
+    }
+
+    /// Scrolling caused by dragging a selection to terminal row `y`
+    ///
+    /// Returns how many rows to scroll the view (negative is up) and `y` clamped into the
+    /// content region. The caller clamps the move to the text.
+    pub(crate) fn drag_scroll(&self, y: usize) -> (isize, usize) {
+        let (frozen, content) = (self.frozen_rows(), self.content_rows());
+        if content == 0 {
+            return (0, y);
+        }
+        if y == frozen {
+            (-1, y)
+        } else if y >= frozen + content {
+            (1, frozen + content - 1)
+        } else {
+            (0, y)
+        }
     }
 
     /// The first view that doesn't overlap the sticky header
@@ -1057,14 +1071,14 @@ impl PagerState {
 
     /// The text position drawn at terminal row `y`, if there is text
     pub(crate) fn position_at_screen_row(&self, y: usize) -> Option<ViewCursor> {
-        let vp = self.viewport();
-        if y >= vp.writable_rows() || self.data_source.line_count() == 0 {
+        let frozen = self.frozen_rows();
+        if y >= self.writable_rows() || self.data_source.line_count() == 0 {
             return None;
         }
-        let (from, rows) = if y < vp.frozen {
+        let (from, rows) = if y < frozen {
             (ViewCursor::TOP, y)
         } else {
-            (self.view, y - vp.frozen)
+            (self.view, y - frozen)
         };
         Some(
             from.forward(self.data_source.as_ref(), &self.layout(), rows)

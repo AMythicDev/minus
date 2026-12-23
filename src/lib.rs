@@ -263,7 +263,6 @@ pub mod source;
 pub mod state;
 #[cfg(feature = "static_output")]
 mod static_pager;
-mod viewport;
 
 #[cfg(feature = "dynamic_output")]
 pub use dynamic_pager::dynamic_paging;

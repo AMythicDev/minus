@@ -102,7 +102,7 @@ pub fn handle_event(
                 return;
             }
 
-            let (scroll, selection_y) = p.viewport().drag_scroll(usize::from(y));
+            let (scroll, selection_y) = p.drag_scroll(usize::from(y));
             let scrolled = scroll != 0 && p.scroll_view(scroll).0 != 0;
 
             #[allow(clippy::cast_possible_truncation)]

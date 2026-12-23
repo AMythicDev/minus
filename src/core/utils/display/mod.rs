@@ -7,12 +7,49 @@ use crossterm::{
 use std::{borrow::Cow, convert::TryInto, fmt::Display, io::Write};
 
 use super::term;
-use crate::{
-    LineNumbers, PagerState,
-    error::MinusError,
-    minus_core,
-    viewport::{ScrollAction, ScrollDir},
-};
+use crate::{LineNumbers, PagerState, error::MinusError, minus_core};
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ScrollDir {
+    /// Content moves up, new rows appear at the bottom
+    Down,
+    /// Content moves down, new rows appear at the top
+    Up,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScrollAction {
+    /// Nothing to draw
+    Unchanged,
+    /// Redraw the whole screen
+    Redraw,
+    /// Scroll the terminal by `by` rows in `dir` and draw only the `by` rows that came in
+    Scroll { dir: ScrollDir, by: usize },
+}
+
+/// How to show a view that moved by `moved` rows (negative is up) on a terminal that has
+/// `writable_rows` rows above the prompt, `frozen` of them a sticky header
+#[must_use]
+pub const fn scroll_action(writable_rows: usize, frozen: usize, moved: isize) -> ScrollAction {
+    let by = moved.unsigned_abs();
+    if by == 0 {
+        ScrollAction::Unchanged
+    // The terminal scroll region would include the header, and a jump of a screen or more
+    // leaves nothing to reuse
+    } else if frozen > 0 || by >= writable_rows {
+        ScrollAction::Redraw
+    } else if moved > 0 {
+        ScrollAction::Scroll {
+            dir: ScrollDir::Down,
+            by,
+        }
+    } else {
+        ScrollAction::Scroll {
+            dir: ScrollDir::Up,
+            by,
+        }
+    }
+}
 
 /// Handles drawing of the screen after the view scrolled by `moved` rows (negative is up)
 ///
@@ -25,7 +62,7 @@ pub fn draw_scroll(
     ps: &mut PagerState,
     moved: isize,
 ) -> Result<(), MinusError> {
-    let (dir, by) = match ps.viewport().scroll_action(moved) {
+    let (dir, by) = match scroll_action(ps.writable_rows(), ps.frozen_rows(), moved) {
         ScrollAction::Unchanged => return Ok(()),
         ScrollAction::Redraw => return draw_full(out, ps),
         ScrollAction::Scroll { dir, by } => (dir, by),

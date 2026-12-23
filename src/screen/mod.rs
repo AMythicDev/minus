@@ -10,8 +10,8 @@ use std::{borrow::Cow, fmt};
 #[cfg(feature = "search")]
 use crate::search;
 
-mod window;
-pub(crate) use window::{RowLayout, ScanStats, rows_from, scan_range};
+mod layout;
+pub(crate) use layout::{RowLayout, ScanStats, rows_from, scan_range};
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS
@@ -21,16 +21,38 @@ pub type Rows = Vec<String>;
 pub type Line<'a> = &'a str;
 pub type TextBlock<'a> = &'a str;
 
+/// One wrapped row of a line, that is only turned into text when it is displayed
+///
+/// The line number gutter is kept apart from the text: a search matches and highlights the text
+/// alone, and counting the rows of a line never has to build any string.
 pub(crate) struct FormattedRow<'a> {
     pub(crate) row: Cow<'a, str>,
     show_line_numbers: bool,
     line_number: Option<usize>,
     padding: usize,
+    /// Highlight what this matches when the row is displayed
+    #[cfg(feature = "search")]
+    highlight: Option<&'a Regex>,
 }
 
-impl FormattedRow<'_> {
+// `'a` only appears in the search term, so without the feature it could be elided
+#[cfg_attr(not(feature = "search"), allow(clippy::elidable_lifetime_names))]
+impl<'a> FormattedRow<'a> {
     fn raw_row(&self) -> &str {
         &self.row
+    }
+
+    /// Highlight the matches of `term` in the text when the row is displayed
+    #[cfg(feature = "search")]
+    pub(crate) const fn highlighting(mut self, term: Option<&'a Regex>) -> Self {
+        self.highlight = term;
+        self
+    }
+
+    /// Whether `term` matches the text of the row, not counting the line number
+    #[cfg(feature = "search")]
+    pub(crate) fn is_match(&self, term: &Regex) -> bool {
+        term.is_match(self.raw_row())
     }
 
     fn fmt_prefix(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -62,31 +84,18 @@ impl FormattedRow<'_> {
 impl fmt::Display for FormattedRow<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.fmt_prefix(f)?;
-        f.write_str(self.raw_row())
-    }
-}
 
-#[cfg(feature = "search")]
-pub(crate) struct SearchFormattedRow<'a, 'b> {
-    row: FormattedRow<'a>,
-    search_term: Option<&'b Regex>,
-    is_match: bool,
-}
-
-#[cfg(feature = "search")]
-impl fmt::Display for SearchFormattedRow<'_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.row.fmt_prefix(f)?;
-
-        if self.is_match {
-            write!(
+        #[cfg(feature = "search")]
+        if let Some(term) = self.highlight
+            && self.is_match(term)
+        {
+            return write!(
                 f,
                 "{}",
-                search::highlight_matches_args(self.row.raw_row(), self.search_term.unwrap())
-            )
-        } else {
-            f.write_str(self.row.raw_row())
+                search::highlight_matches_args(self.raw_row(), term)
+            );
         }
+        f.write_str(self.raw_row())
     }
 }
 
@@ -292,7 +301,7 @@ fn carry_sgr(rows: Vec<Cow<'_, str>>) -> Vec<Cow<'_, str>> {
 }
 
 pub(crate) fn format_line(
-    line: Line<'_>,
+    line: &str,
     len_line_number: usize,
     line_number: usize,
     show_line_numbers: LineNumbers,
@@ -338,24 +347,8 @@ pub(crate) fn format_line(
             None
         },
         padding,
-    })
-}
-
-#[cfg(feature = "search")]
-pub(crate) fn format_search_rows<'a: 'b, 'b>(
-    rows: impl Iterator<Item = FormattedRow<'b>> + 'b,
-    search_term: Option<&'a Regex>,
-) -> impl Iterator<Item = (SearchFormattedRow<'b, 'a>, bool)> + 'b {
-    rows.map(move |row| {
-        let is_match = search_term.is_some_and(|st| st.is_match(row.raw_row()));
-        (
-            SearchFormattedRow {
-                row,
-                search_term,
-                is_match,
-            },
-            is_match,
-        )
+        #[cfg(feature = "search")]
+        highlight: None,
     })
 }
 

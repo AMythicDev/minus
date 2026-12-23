@@ -414,6 +414,37 @@ mod draw_scroll_tests {
     }
 }
 
+mod scroll_action_tests {
+    use super::super::{ScrollAction, ScrollDir, scroll_action};
+
+    #[test]
+    fn small_moves_use_the_terminal_scroll() {
+        assert_eq!(scroll_action(9, 0, 0), ScrollAction::Unchanged);
+        assert_eq!(
+            scroll_action(9, 0, 2),
+            ScrollAction::Scroll {
+                dir: ScrollDir::Down,
+                by: 2
+            }
+        );
+        assert_eq!(
+            scroll_action(9, 0, -8),
+            ScrollAction::Scroll {
+                dir: ScrollDir::Up,
+                by: 8
+            }
+        );
+    }
+
+    #[test]
+    fn a_screenful_or_a_header_redraws() {
+        assert_eq!(scroll_action(9, 0, 9), ScrollAction::Redraw);
+        assert_eq!(scroll_action(9, 0, -100), ScrollAction::Redraw);
+        assert_eq!(scroll_action(9, 2, 1), ScrollAction::Redraw);
+        assert_eq!(scroll_action(9, 2, 0), ScrollAction::Unchanged);
+    }
+}
+
 mod horizontal_crop_tests {
     use super::super::crop_for_horizontal_scroll;
 

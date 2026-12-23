@@ -384,7 +384,7 @@ mod line_numbers {
     }
 }
 
-mod tests {
+mod state {
     use crate::{LineNumbers, cursor::ViewCursor, source::InMemorySource, state::PagerState};
     use parking_lot::Mutex;
     use std::fmt::Write as _;
@@ -439,6 +439,34 @@ mod tests {
         ps.frozen_lines = 100;
         assert_eq!(ps.frozen_rows(), 4);
         assert_eq!(ps.content_rows(), 0);
+    }
+
+    #[test]
+    fn the_prompt_and_the_header_take_rows_from_the_content() {
+        let mut ps = state_for(numbered_source(50));
+        ps.rows = 10;
+        assert_eq!((ps.writable_rows(), ps.content_rows()), (9, 9));
+        ps.frozen_lines = 2;
+        assert_eq!(ps.content_rows(), 7);
+        ps.frozen_lines = 100;
+        assert_eq!(ps.content_rows(), 0, "the header can't eat the prompt");
+        ps.rows = 0;
+        assert_eq!((ps.writable_rows(), ps.content_rows()), (0, 0));
+    }
+
+    #[test]
+    fn dragging_a_selection_to_an_edge_scrolls() {
+        let mut ps = state_for(numbered_source(50));
+        ps.rows = 10;
+        ps.frozen_lines = 2;
+        assert_eq!(ps.drag_scroll(2), (-1, 2), "top edge scrolls up");
+        assert_eq!(ps.drag_scroll(9), (1, 8), "bottom edge scrolls down");
+        assert_eq!(ps.drag_scroll(5), (0, 5), "inside does nothing");
+
+        ps.frozen_lines = 0;
+        assert_eq!(ps.drag_scroll(0), (-1, 0));
+        ps.rows = 1;
+        assert_eq!(ps.drag_scroll(3), (0, 3), "no content rows");
     }
 
     #[test]

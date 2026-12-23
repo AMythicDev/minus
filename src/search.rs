@@ -169,7 +169,7 @@ impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
             screen: &ps.screen,
             source: ps.data_source.as_ref(),
             initial_left_mark: ps.left_mark,
-            content_rows: ps.viewport().content_rows(),
+            content_rows: ps.content_rows(),
             frozen_rows: ps.frozen_rows(),
             views: (ps.first_view(), ps.last_view()),
             layout: ps.layout(),
