@@ -39,8 +39,7 @@ pub fn handle_event(
             }
             p.data_source = source;
             p.view = crate::ViewCursor::TOP;
-            p.begin_rescan();
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            p.relayout(command_queue);
         }
         Command::UserInput(InputEvent::Exit) => {
             if p.exit_help() {
@@ -151,14 +150,11 @@ pub fn handle_event(
         Command::UserInput(InputEvent::UpdateTermArea(c, r)) => {
             p.rows = r;
             p.cols = c;
-            p.begin_rescan();
-            // Readjust the text wrapping for the new number of columns
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            p.relayout(command_queue);
         }
-        Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
+        Command::SetLineNumbers(l) | Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
             p.line_numbers = l;
-            p.begin_rescan();
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            p.relayout(command_queue);
         }
         Command::UserInput(InputEvent::Number(n)) => {
             p.prefix_num.push(n);
@@ -183,10 +179,9 @@ pub fn handle_event(
             }
         }
 
-        Command::UserInput(InputEvent::HorizontalScroll(val)) => {
+        Command::LineWrapping(val) | Command::UserInput(InputEvent::HorizontalScroll(val)) => {
             p.screen.line_wrapping = val;
-            p.begin_rescan();
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            p.relayout(command_queue);
         }
 
         Command::SetPrompt(ref text) | Command::SendMessage(ref text) => {
@@ -198,18 +193,9 @@ pub fn handle_event(
             p.format_prompt();
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
-        Command::SetLineNumbers(ln) => {
-            p.line_numbers = ln;
-            p.begin_rescan();
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        }
         Command::SetFrozenLines(n) => {
             p.frozen_lines = n;
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        }
-        Command::LineWrapping(lw) => {
-            p.screen.line_wrapping = lw;
-            p.begin_rescan();
         }
         #[cfg(feature = "static_output")]
         Command::SetRunNoOverflow(val) => p.run_no_overflow = val,
@@ -405,6 +391,24 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(ps.prompt, TEST_STR.to_string());
+    }
+
+    #[test]
+    #[cfg(any(feature = "dynamic_output", feature = "static_output"))]
+    fn line_wrapping_command_redraws_display() {
+        let mut ps = PagerState::new().unwrap();
+        let mut command_queue = CommandQueue::new_zero();
+        handle_event(
+            Command::LineWrapping(false),
+            &mut ps,
+            &mut command_queue,
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!ps.screen.line_wrapping);
+        assert_eq!(
+            command_queue.pop_front(),
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
     }
 
     #[test]

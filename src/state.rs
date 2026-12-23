@@ -32,7 +32,10 @@ use std::{
     time::Duration,
 };
 
-use crate::minus_core::{commands::Command, ev_handler::handle_event};
+use crate::minus_core::{
+    commands::{Command, IoCommand},
+    ev_handler::handle_event,
+};
 use crossbeam_channel::Receiver;
 
 #[cfg(feature = "search")]
@@ -308,6 +311,12 @@ impl PagerState {
     /// Run the scan in progress to its end
     pub(crate) fn finish_scan(&mut self) {
         self.step_scan(None, &mut CommandQueue::new_zero());
+    }
+
+    /// Something changed how the text is laid out: rescan it and redraw the display
+    pub(crate) fn relayout(&mut self, command_queue: &mut CommandQueue) {
+        self.begin_rescan();
+        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
     }
 
     /// Whether anything needs the whole text to be read

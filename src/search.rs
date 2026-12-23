@@ -68,13 +68,8 @@ use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::Hinter;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Editor, Helper, error::ReadlineError};
-use std::{
-    borrow::Cow,
-    convert::TryInto,
-    fmt,
-    io::Write,
-    sync::{LazyLock, Mutex},
-};
+use std::cell::RefCell;
+use std::{borrow::Cow, convert::TryInto, fmt, io::Write, sync::LazyLock};
 
 static INVERT: LazyLock<String> = LazyLock::new(|| Attribute::Reverse.to_string());
 static NORMAL: LazyLock<String> = LazyLock::new(|| Attribute::NoReverse.to_string());
@@ -347,24 +342,9 @@ fn draw_preview(
     Ok(())
 }
 
-// HACK: GET the bare `Write` trait to be `Send` + `Sync` without leaving the lock
-struct ThreadSafeWriter<'a>(*mut (dyn Write + 'a));
-
-unsafe impl Send for ThreadSafeWriter<'_> {}
-unsafe impl Sync for ThreadSafeWriter<'_> {}
-
-impl Write for ThreadSafeWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        unsafe { (*self.0).write(buf) }
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        unsafe { (*self.0).flush() }
-    }
-}
-
 struct SearchHelper<'a> {
-    out: Mutex<ThreadSafeWriter<'a>>,
-    search_opts: Mutex<SearchOpts<'a>>,
+    out: RefCell<&'a mut dyn Write>,
+    search_opts: RefCell<SearchOpts<'a>>,
     incremental_search_condition: &'a (dyn Fn(&SearchOpts, &str) -> bool + Send + Sync),
 }
 
@@ -372,8 +352,8 @@ impl Helper for SearchHelper<'_> {}
 
 impl Highlighter for SearchHelper<'_> {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
-        let mut out = self.out.lock().unwrap();
-        let mut so = self.search_opts.lock().unwrap();
+        let mut out = self.out.borrow_mut();
+        let mut so = self.search_opts.borrow_mut();
 
         so.compiled_regex = Regex::new(line).ok();
 
@@ -438,10 +418,9 @@ pub(crate) fn fetch_input(
 
     let mut readline = Editor::<SearchHelper<'_>, _>::new().unwrap();
     let search_opts = SearchOpts::from(ps);
-    let writer_ptr: *mut dyn std::io::Write = std::ptr::from_mut(out);
     readline.set_helper(Some(SearchHelper {
-        out: Mutex::new(ThreadSafeWriter(writer_ptr)),
-        search_opts: Mutex::new(search_opts),
+        out: RefCell::new(out),
+        search_opts: RefCell::new(search_opts),
         incremental_search_condition: &*ps.search_state.incremental_search_condition,
     }));
 
@@ -449,7 +428,7 @@ pub(crate) fn fetch_input(
 
     // Teardown: almost opposite of setup
     let helper = readline.helper_mut().unwrap();
-    let mut out_lock = helper.out.lock().unwrap();
+    let mut out_lock = helper.out.borrow_mut();
     term::move_cursor(&mut *out_lock, 0, ps.rows.try_into().unwrap(), false)?;
     write!(
         &mut *out_lock,
@@ -463,7 +442,7 @@ pub(crate) fn fetch_input(
 
     match prompt {
         Ok(str) => {
-            let mut so = helper.search_opts.lock().unwrap();
+            let mut so = helper.search_opts.borrow_mut();
             Ok(FetchInputResult {
                 compiled_regex: so.compiled_regex.take(),
                 string: str,
