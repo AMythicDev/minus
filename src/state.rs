@@ -103,6 +103,9 @@ const SCAN_CHUNK: usize = 512;
 pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
 /// Least time between two redraws of the prompt while a scan runs
 const SCAN_REDRAW: Duration = Duration::from_millis(100);
+/// The frames of the indicator shown while a search looks for its first match
+#[cfg(feature = "search")]
+const SEARCH_SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 /// Most search matches that are kept, so a pattern that matches everything in a huge text
 /// can't use memory in proportion to it: 16 MB at 16 bytes a match
 #[cfg(feature = "search")]
@@ -125,6 +128,10 @@ pub(crate) struct ScanJob {
     /// Move to the first match at or after the view as soon as one is found
     #[cfg(feature = "search")]
     jump: bool,
+    /// Whether the job finds the matches of the search term from scratch, which is when the
+    /// prompt says it is searching
+    #[cfg(feature = "search")]
+    searching: bool,
     /// Whether it is scanning the part before the view
     #[cfg(feature = "search")]
     wrapped: bool,
@@ -133,6 +140,9 @@ pub(crate) struct ScanJob {
     #[cfg(feature = "search")]
     wrapped_idx: Vec<ViewCursor>,
     last_redraw: Instant,
+    /// How many times the prompt was redrawn during the scan, which turns the spinner
+    #[cfg(feature = "search")]
+    ticks: usize,
 }
 
 impl ScanJob {
@@ -145,10 +155,14 @@ impl ScanJob {
             #[cfg(feature = "search")]
             jump: false,
             #[cfg(feature = "search")]
+            searching: false,
+            #[cfg(feature = "search")]
             wrapped: false,
             #[cfg(feature = "search")]
             wrapped_idx: Vec::new(),
             last_redraw: Instant::now(),
+            #[cfg(feature = "search")]
+            ticks: 0,
         }
     }
 
@@ -451,7 +465,13 @@ impl PagerState {
             let start = self.view.line.min(count - 1);
             // The lines before the view come last, and the view's own line is read once more
             // as a match can be on a row of it above the view
-            self.scan_job = Some(ScanJob::new(start..count, Some(0..start + 1), count));
+            #[cfg_attr(not(feature = "search"), allow(unused_mut))]
+            let mut job = ScanJob::new(start..count, Some(0..start + 1), count);
+            #[cfg(feature = "search")]
+            {
+                job.searching = self.search_state.search_term.is_some();
+            }
+            self.scan_job = Some(job);
         }
         self.format_prompt();
     }
@@ -464,6 +484,8 @@ impl PagerState {
         if let Some(job) = &mut self.scan_job {
             job.jump = true;
         }
+        // Show that the search is looking for its first match
+        self.format_prompt();
     }
 
     /// Pick up what was appended to the source since the last scan
@@ -572,6 +594,10 @@ impl PagerState {
         }
         if job.last_redraw.elapsed() >= SCAN_REDRAW {
             job.last_redraw = Instant::now();
+            #[cfg(feature = "search")]
+            {
+                job.ticks += 1;
+            }
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         self.scan_job = Some(job);
@@ -716,17 +742,20 @@ impl PagerState {
         #[cfg(feature = "search")]
         let mut search_str = String::new();
         #[cfg(feature = "search")]
-        if !self.search_state.search_idx.is_empty() {
-            // Neither the number nor the total is known until the scan has seen the whole text
-            let scanning = self.scan_job.is_some();
-            let at = match self.search_state.current_index {
-                Some(at) if !scanning => (at + 1).to_string(),
-                _ => "?".to_string(),
-            };
-            let total = match (scanning, self.search_state.matches_capped) {
-                (true, _) => "?".to_string(),
-                (false, true) => format!("{}+", self.search_state.max_matches),
-                (false, false) => self.search_state.search_idx.len().to_string(),
+        if let Some(job) = self.scan_job.as_ref().filter(|job| job.searching) {
+            // The matches are not all known until the scan is done: show that it is looking
+            // and then the result, instead of numbers that would change
+            let frame = SEARCH_SPINNER[job.ticks % SEARCH_SPINNER.len()];
+            write!(search_str, " searching {frame} ").unwrap();
+        } else if !self.search_state.search_idx.is_empty() {
+            let at = self
+                .search_state
+                .current_index
+                .map_or_else(|| "?".to_string(), |at| (at + 1).to_string());
+            let total = if self.search_state.matches_capped {
+                format!("{}+", self.search_state.max_matches)
+            } else {
+                self.search_state.search_idx.len().to_string()
             };
             write!(search_str, " {at}/{total} ").unwrap();
         }
@@ -1312,6 +1341,16 @@ impl PagerState {
         .into_iter()
         .map(|(_, row)| row)
         .collect()
+    }
+
+    /// Make the scan in progress think the prompt was last redrawn a second ago
+    #[cfg(feature = "search")]
+    pub(crate) fn age_scan_redraw(&mut self) {
+        if let Some(job) = &mut self.scan_job {
+            job.last_redraw = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("the clock has run for more than a second");
+        }
     }
 
     /// The display row the view is at

@@ -20,7 +20,8 @@ This file documents all changes made to the project and is updated before each r
 * `IncrementalSearchOpts::initial_upper_mark` and `lines_to_row_map` are replaced by `initial_view`.
 * At most 1,000,000 search matches are kept (about 16 MB), so a pattern that matches every line of a huge file can't use memory in proportion to it.
   Past that the counter shows `?/1000000+`, and `n` / `p` don't wrap around.
-* The search match counter shows `?/?` until the background pass has seen the whole text. While it runs, `n` / `p` only see the matches found so far.
+* While a search is looking for its matches the prompt shows `searching |` with a turning spinner, and the match counter (`n/total`) replaces it once the background pass has seen the whole text.
+  While it runs, `n` / `p` only see the matches found so far.
 * `1G` now goes to line 1 (it went to the bottom).
 
 ### Fixed

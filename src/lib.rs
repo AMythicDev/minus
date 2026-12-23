@@ -66,7 +66,8 @@
 //! * Jumping to a line (`G`, `<n>G`), scrolling and resizing never wait for the whole text to be
 //!   read. Things that need every line (the longest line while horizontal scrolling, the number
 //!   of search matches) are worked out in the background, in short steps between key presses,
-//!   and show up when they are ready. The search counter reads `?/?` until then.
+//!   and show up when they are ready. The prompt shows a spinner while a search is looking,
+//!   then the match counter.
 //! * At most one million search matches are kept, so a pattern that matches every line of a huge
 //!   file can't use up memory.
 //! * [`FileSource`](source::FileSource) turns invalid UTF-8 into `U+FFFD`, reads very long lines

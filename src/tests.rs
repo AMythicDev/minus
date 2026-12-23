@@ -732,14 +732,123 @@ mod state {
 
     #[test]
     #[cfg(feature = "search")]
-    fn the_count_is_unknown_while_the_scan_runs() {
-        let mut ps = searching("line 1(2) ");
+    fn the_prompt_says_a_search_is_looking_until_it_is_done() {
+        let mut ps = searching("need(le)");
         ps.begin_search_rescan();
-        let mut queue = crate::minus_core::CommandQueue::new_zero();
-        ps.step_scan(Some(Duration::ZERO), &mut queue);
-        assert_ne!(ps.search_state.search_idx, []);
+        // Straight away, before anything was scanned
         assert!(
-            ps.displayed_prompt.contains("/? "),
+            ps.displayed_prompt.contains(" searching | "),
+            "{}",
+            ps.displayed_prompt
+        );
+
+        // The spinner turns with each redraw of the prompt
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        for frame in ["/", "-", "\\", "|"] {
+            ps.age_scan_redraw();
+            ps.step_scan(Some(Duration::ZERO), &mut queue);
+            assert!(
+                ps.displayed_prompt
+                    .contains(&format!(" searching {frame} ")),
+                "{}",
+                ps.displayed_prompt
+            );
+        }
+
+        // Finding the first match doesn't change it: numbers that would still change are not
+        // shown. It keeps spinning until the scan is done.
+        while ps.view == ViewCursor::TOP {
+            ps.step_scan(Some(Duration::ZERO), &mut queue);
+        }
+        assert!(ps.scan_job.is_some());
+        assert!(
+            ps.displayed_prompt.contains("searching"),
+            "{}",
+            ps.displayed_prompt
+        );
+        assert!(
+            !ps.displayed_prompt.contains('?'),
+            "{}",
+            ps.displayed_prompt
+        );
+
+        // Then the result takes its place
+        ps.finish_scan_with(&mut queue);
+        assert!(
+            ps.displayed_prompt.contains(" 1/1 "),
+            "{}",
+            ps.displayed_prompt
+        );
+        assert!(!ps.displayed_prompt.contains("searching"));
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn a_search_that_finds_nothing_does_not_leave_the_indicator_behind() {
+        let mut ps = searching("abs(ent)");
+        ps.begin_search_rescan();
+        assert!(ps.displayed_prompt.contains(" searching "));
+        ps.finish_scan();
+        assert!(
+            !ps.displayed_prompt.contains("searching"),
+            "{}",
+            ps.displayed_prompt
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn scrolling_away_from_a_running_search_keeps_the_indicator_until_it_is_done() {
+        let mut ps = searching("need(le)");
+        ps.begin_search_rescan();
+        ps.scroll_view(3);
+        ps.format_prompt();
+        assert!(
+            ps.displayed_prompt.contains("searching"),
+            "the matches are still being found: {}",
+            ps.displayed_prompt
+        );
+        ps.finish_scan();
+        assert!(
+            !ps.displayed_prompt.contains("searching"),
+            "{}",
+            ps.displayed_prompt
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn growth_while_a_search_is_shown_does_not_bring_the_indicator_back() {
+        let mut ps = searching("line [0-9]*0 ");
+        ps.begin_search_rescan();
+        ps.finish_scan();
+        let before = ps.displayed_prompt.clone();
+        assert!(before.contains('/') && !before.contains("searching"));
+
+        // New lines are scanned for matches in the background without a spinner
+        let source = InMemorySource::from(format!("{}line 30 \n", "x\n".repeat(20)));
+        ps.data_source = Box::new(source.clone());
+        ps.begin_rescan();
+        ps.finish_scan();
+        source.append("line 40 \n");
+        ps.refresh_from_source();
+        assert!(ps.scan_job.is_some());
+        ps.format_prompt();
+        assert!(
+            !ps.displayed_prompt.contains("searching"),
+            "{}",
+            ps.displayed_prompt
+        );
+    }
+
+    #[test]
+    fn a_scan_that_is_not_a_search_shows_no_indicator() {
+        let mut ps = long_state();
+        ps.screen.line_wrapping = false;
+        ps.begin_rescan();
+        assert!(ps.scan_job.is_some());
+        assert!(
+            !ps.displayed_prompt.contains("searching"),
             "{}",
             ps.displayed_prompt
         );
@@ -852,13 +961,14 @@ mod state {
 
     #[test]
     #[cfg(feature = "search")]
-    fn the_match_number_is_only_shown_when_it_is_known() {
+    fn the_match_number_is_shown_when_the_scan_is_done() {
         let mut ps = searching("line [0-9]*0 ");
         ps.begin_search_rescan();
         let mut queue = crate::minus_core::CommandQueue::new_zero();
         ps.step_scan(Some(Duration::ZERO), &mut queue);
+        // No numbers while the scan runs, as they could still change
         assert!(
-            ps.displayed_prompt.contains(" ?/? "),
+            ps.displayed_prompt.contains("searching"),
             "{}",
             ps.displayed_prompt
         );

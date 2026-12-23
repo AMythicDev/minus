@@ -353,8 +353,10 @@ fn apply_search_query(
         return;
     };
 
-    // The scan moves the view to the first match, as soon as it finds one
+    // The scan moves the view to the first match, as soon as it finds one. Until then the
+    // prompt says it is looking, and the search prompt that was just closed left it blank.
     p.begin_search_rescan();
+    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
 }
 
 #[cfg(test)]
@@ -769,6 +771,13 @@ mod tests {
             },
             &mut ps,
             &mut command_queue,
+        );
+        // The prompt line is blank after the search prompt closed: draw the indicator at once
+        assert!(command_queue.contains(&Command::Io(IoCommand::RedrawPrompt)));
+        assert!(
+            ps.displayed_prompt.contains("searching"),
+            "{}",
+            ps.displayed_prompt
         );
         ps.finish_scan_with(&mut command_queue);
 
