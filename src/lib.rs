@@ -26,6 +26,52 @@
 //!
 //! See the docs for the respective items to learn more on its usage.
 //!
+//! # Data sources
+//!
+//! minus does not take your text, it reads it. The text lives in a [`DataSource`](source::DataSource) and minus asks
+//! it for the lines it needs to draw the screen. You can set the source by using [`Pager::set_data_source`].
+//! minus already comes with two builtin sources:
+//!
+//! * [`InMemorySource`](source::InMemorySource): text you build in your program. Append to it as
+//!   often as you like, from any thread. This is what the examples below use.
+//! * [`FileSource`](source::FileSource): pages a file without loading it. It indexes the file in
+//!   the background, so the first page is there at once even for gigabytes of text, and it
+//!   follows the file as it grows.
+//!
+//! ```rust,no_run
+//! use minus::{Pager, source::FileSource};
+//!
+//! # #[cfg(feature = "dynamic_output")]
+//! use minus::dynamic_paging;
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let pager = Pager::new();
+//!     pager.set_data_source(FileSource::open("/var/log/syslog")?)?;
+//!     # #[cfg(feature = "dynamic_output")]
+//!     dynamic_paging(pager)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! You can also implement your own custom data source. See the [source] module for more information.
+//!
+//! See `examples/custom-source.rs` for a complete program, and `examples/file-source.rs` for
+//! [`FileSource`](source::FileSource).
+//!
+//! Some things to know:
+//! * minus only reads from a source. If your text grows while the pager runs, grow it yourself
+//!   (an [`InMemorySource`](source::InMemorySource) shared as `Arc<Mutex<_>>` is the usual way)
+//!   and minus notices. Return `true` from [`DataSource::is_complete`](source::DataSource::is_complete) if it never will, to save
+//!   the checks.
+//! * Jumping to a line (`G`, `<n>G`), scrolling and resizing never wait for the whole text to be
+//!   read. Things that need every line (the longest line while horizontal scrolling, the number
+//!   of search matches) are worked out in the background, in short steps between key presses,
+//!   and show up when they are ready. The search counter reads `?/?` until then.
+//! * At most one million search matches are kept, so a pattern that matches every line of a huge
+//!   file can't use up memory.
+//! * [`FileSource`](source::FileSource) turns invalid UTF-8 into `U+FFFD`, reads very long lines
+//!   whole, and doesn't notice a file that was replaced (as opposed to appended to or truncated).
+//!
 //! # Examples
 //!
 //! ## Threads

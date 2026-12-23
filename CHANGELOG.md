@@ -5,7 +5,7 @@ This file documents all changes made to the project and is updated before each r
 ### Added
 * Add `Pager::set_frozen_lines` to keep the first `n` lines (e.g. a header) fixed while the rest of the output scrolls beneath them.
 * Add the `DataSource` trait and `InMemorySource` / `FileSource`: minus reads the text lazily from a source instead of keeping its own copy,
-  so memory no longer grows with the size of the input. `Pager::set_data_source` replaces `set_text`, `push_str` and `fmt::Write for Pager`.
+  so memory no longer grows with the size of the input. `Pager::set_data_source` takes a source; see the `custom-source` and `file-source` examples.
 * Add `ViewCursor`, a position in the text as a line and a row inside it, and `PagerState::view`.
 * Add `InputEvent::Scroll`, `InputEvent::GoToLine` and `InputEvent::GoToEnd`.
 
@@ -26,6 +26,8 @@ This file documents all changes made to the project and is updated before each r
 * A search that is still looking for its first match no longer moves the view after the user has scrolled.
 
 ### Removed
+* `Pager::set_text`, `Pager::push_str` and `fmt::Write for Pager`, and the `SetData` / `AppendData` commands behind them: text is no longer
+  copied into the pager. Put it in a `DataSource` (`InMemorySource` has `append`, `fmt::Write` and `From<&str>`) and use `Pager::set_data_source`.
 * `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.
 
 ### Performance

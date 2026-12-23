@@ -26,6 +26,8 @@ examples:
  cargo clippy --example=msg-tokio --features=dynamic_output
  cargo clippy --example=static --features=static_output
  cargo clippy --example=less-rs --features=dynamic_output,search
+ cargo clippy --example=custom-source --features=dynamic_output
+ cargo clippy --example=file-source --features=dynamic_output
 
 lint: _prechecks
   cargo hack --feature-powerset clippy --all-targets
