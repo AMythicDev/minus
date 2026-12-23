@@ -12,7 +12,9 @@ use crate::search;
 
 mod window;
 pub use window::WindowCache;
-pub(crate) use window::{RowLayout, ScanStats, format_row_range, scan_lines};
+#[cfg(test)]
+pub(crate) use window::scan_lines;
+pub(crate) use window::{RowLayout, ScanStats, format_row_range, scan_range};
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS

@@ -211,6 +211,7 @@ pub struct ScanStats {
 /// fresh state for a full scan.
 ///
 /// Only one line is held at a time.
+#[cfg(test)]
 pub fn scan_lines(
     source: &dyn DataSource,
     layout: &RowLayout<'_>,
@@ -219,14 +220,38 @@ pub fn scan_lines(
     map: &mut LinesRowMap,
     stats: &mut ScanStats,
 ) {
+    scan_range(
+        source,
+        layout,
+        from_line,
+        layout.line_count,
+        from_row,
+        map,
+        stats,
+    );
+}
+
+/// Like [`scan_lines`] but stops before line `to_line`, so a scan can be done in slices
+///
+/// A later call resumes with `from_line = to_line` and `from_row = stats.row_count`.
+pub fn scan_range(
+    source: &dyn DataSource,
+    layout: &RowLayout<'_>,
+    from_line: usize,
+    to_line: usize,
+    from_row: usize,
+    map: &mut LinesRowMap,
+    stats: &mut ScanStats,
+) {
+    let to_line = to_line.min(layout.line_count);
     let mut row = from_row;
     stats.last_line_row = from_row;
     map.truncate(from_line);
     #[cfg(feature = "search")]
     drop(stats.search_idx.split_off(&row));
 
-    let mut lines = source.lines(from_line..layout.line_count);
-    for idx in from_line..layout.line_count {
+    let mut lines = source.lines(from_line..to_line);
+    for idx in from_line..to_line {
         let line = lines.next().unwrap_or_default();
         map.record(idx, row);
         stats.last_line_row = row;

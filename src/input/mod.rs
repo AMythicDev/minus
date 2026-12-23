@@ -637,7 +637,7 @@ impl InputClassifier for DefaultInputClassifier {
                 code: KeyCode::Char('h'),
                 modifiers,
                 ..
-            }) if modifiers == KeyModifiers::CONTROL.intersection(KeyModifiers::SHIFT) => {
+            }) if modifiers == KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) => {
                 Some(InputEvent::HorizontalScroll(!ps.screen.line_wrapping))
             }
 

@@ -15,7 +15,7 @@ use crate::{
     input::InputEvent,
     minus_core::{
         RunMode,
-        commands::{Command, IoCommand},
+        commands::Command,
         ev_handler::handle_event,
         utils::{display::draw_full, term},
     },
@@ -33,9 +33,10 @@ use std::{
 
 #[cfg(feature = "search")]
 use parking_lot::Condvar;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::{CommandQueue, RUNMODE, utils::display::draw_for_change};
+use crate::state::SCAN_SLICE;
 
 /// The main entry point of minus
 ///
@@ -85,6 +86,17 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
     #[allow(unused_mut)]
     let mut ps = crate::state::PagerState::generate_initial_state(&pager.rx)?;
     *super::RUNMODE.lock() = rm;
+    #[cfg(feature = "static_output")]
+    let is_static = rm == RunMode::Static;
+    #[cfg(not(feature = "static_output"))]
+    let is_static = false;
+    if is_static {
+        // Static output is written once, so the whole text has to be laid out
+        ps.finish_scan();
+    } else {
+        // Lay out the first screen before it is drawn; the loop scans the rest
+        ps.step_scan(Some(SCAN_SLICE), &mut CommandQueue::new_zero());
+    }
     ps.run_hooks(Hook::PrePagerStart);
 
     let output_sink = ps.output_sink.clone();
@@ -252,47 +264,45 @@ fn start_reactor(
                 break;
             }
 
-            let next_command = if command_queue.is_empty() {
+            let scanning = ps.lock().scan_job.is_some();
+            let next_command = if !command_queue.is_empty() {
+                Some(command_queue.pop_front().unwrap())
+            } else if scanning {
+                // Don't wait: the scan has work to do between the commands
+                rx.try_recv().ok()
+            } else {
                 // A timeout instead of a blocking receive so that changes in the data source
                 // are polled while waiting for commands
                 rx.recv_timeout(std::time::Duration::from_millis(100)).ok()
-            } else {
-                Some(command_queue.pop_front().unwrap())
             };
 
-            let should_reformat = {
-                let mut p = ps.lock();
-                if let Some(Command::Io(ic)) = next_command {
-                    use crate::minus_core::ev_handler::handle_io_command;
+            let mut p = ps.lock();
+            if let Some(Command::Io(ic)) = next_command {
+                use crate::minus_core::ev_handler::handle_io_command;
 
-                    handle_io_command(
-                        ic,
-                        &mut *output_sink.lock(),
-                        &mut p,
-                        &mut command_queue,
-                        #[cfg(feature = "search")]
-                        input_thread_running,
-                    )?;
-                } else if let Some(command) = next_command {
-                    handle_event(command, &mut p, &mut command_queue, is_exited);
-                }
+                handle_io_command(
+                    ic,
+                    &mut *output_sink.lock(),
+                    &mut p,
+                    &mut command_queue,
+                    #[cfg(feature = "search")]
+                    input_thread_running,
+                )?;
+            } else if let Some(command) = next_command {
+                handle_event(command, &mut p, &mut command_queue, is_exited);
+            }
 
-                // Poll the data source for changes and reformat when it differs from what
-                // minus has already formatted
-                command_queue.is_empty() && p.source_changed(p.data_source.as_ref())
-            };
-
-            if should_reformat {
-                let (follow, fmt_count) = {
-                    let mut p = ps.lock();
+            if command_queue.is_empty() {
+                if p.scan_job.is_some() {
+                    p.step_scan(Some(SCAN_SLICE), &mut command_queue);
+                } else if p.source_changed(p.data_source.as_ref()) {
+                    // The source differs from what minus has formatted: rescan what changed
                     p.refresh_from_source();
-                    (p.follow_output, p.screen.formatted_lines_count())
-                };
-                if follow {
-                    command_queue.push_back(Command::Io(IoCommand::SetUpperMark(fmt_count)));
-                } else {
-                    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 }
+            }
+            if p.scan_job.is_some() {
+                // The input thread needs the state to classify keys: let it in before the next slice
+                MutexGuard::unlock_fair(p);
             }
         },
         #[cfg(feature = "static_output")]
@@ -333,6 +343,8 @@ fn start_reactor(
                 } else if let Ok(command) = next_command {
                     handle_event(command, &mut p, &mut command_queue, is_exited);
                 }
+                // Nothing else runs in static mode, so scans don't need slicing
+                p.finish_scan_with(&mut command_queue);
             }
         }
         RunMode::Uninitialized => panic!(

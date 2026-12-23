@@ -375,6 +375,7 @@ fn pager_state_follows_a_growing_file() {
     wait_for(|| ps.data_source.line_count() == 4 && ps.data_source.last_line_terminated());
     assert!(ps.source_changed(ps.data_source.as_ref()));
     ps.refresh_from_source();
+    ps.finish_scan();
     assert_eq!(ps.all_rows(), ["one", "two", "three", "four"]);
     assert_eq!(ps.screen.unterminated, 0);
     assert!(!ps.source_changed(ps.data_source.as_ref()));

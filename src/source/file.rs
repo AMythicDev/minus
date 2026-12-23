@@ -62,16 +62,26 @@ impl Index {
         }
     }
 
-    fn extend(&mut self, chunk: &[u8]) {
+    /// Line starts in `chunk`, which follows the indexed bytes, and whether it ends in `\n`
+    ///
+    /// Takes no lock-held state beyond `&self`, so the indexer can scan outside the write lock
+    /// and readers only wait for the short [`append`](Self::append).
+    fn scan(&self, chunk: &[u8]) -> (Vec<u64>, bool) {
+        let mut starts = Vec::new();
         let mut at_line_start = self.terminated;
         for (i, &byte) in chunk.iter().enumerate() {
             if at_line_start {
-                self.starts.push(self.len + i as u64);
+                starts.push(self.len + i as u64);
             }
             at_line_start = byte == b'\n';
         }
-        self.len += chunk.len() as u64;
-        self.terminated = at_line_start;
+        (starts, at_line_start)
+    }
+
+    fn append(&mut self, starts: &[u64], chunk_len: usize, terminated: bool) {
+        self.starts.extend_from_slice(starts);
+        self.len += chunk_len as u64;
+        self.terminated = terminated;
     }
 }
 
@@ -115,7 +125,10 @@ impl Shared {
             if read == 0 {
                 break;
             }
-            self.index.write().extend(&buf[..read]);
+            // Scan outside the write lock: only this thread writes, and in an unoptimized
+            // build a long scan would otherwise keep readers waiting nearly all the time
+            let (starts, terminated) = self.index.read().scan(&buf[..read]);
+            self.index.write().append(&starts, read, terminated);
             read_total += read as u64;
             progressed = true;
         }

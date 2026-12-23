@@ -16,7 +16,7 @@ use crate::{
             display::{self},
         },
     },
-    screen::{self, RowLayout, ScanStats, Screen, format_row_range, scan_lines},
+    screen::{self, RowLayout, ScanStats, Screen, format_row_range, scan_range},
     source::{DataSource, InMemorySource},
     viewport::Viewport,
 };
@@ -28,10 +28,15 @@ use std::{
     borrow::Cow,
     collections::hash_map::RandomState,
     sync::{Arc, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
-use crate::minus_core::{commands::Command, ev_handler::handle_event};
+use crate::minus_core::{
+    commands::{Command, IoCommand},
+    ev_handler::handle_event,
+};
 use crossbeam_channel::Receiver;
+use std::fmt::Write as _;
 
 #[cfg(feature = "search")]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
@@ -84,6 +89,49 @@ impl Default for SearchState {
 pub struct Selection {
     pub absolute_row: usize,
     pub col: usize,
+}
+
+/// Lines scanned between two checks of the clock
+const SCAN_CHUNK: usize = 512;
+/// How long one slice of a rescan may take, so keys are handled in between
+pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
+/// Least time between two redraws while a rescan runs
+const SCAN_REDRAW: Duration = Duration::from_millis(100);
+
+/// The layout being built while the view still shows the old one
+struct Building {
+    map: LinesRowMap,
+    stats: ScanStats,
+}
+
+/// A rescan of the data source that runs in slices
+///
+/// Only the lines `next_line..end_line` are left to scan. A full job re-lays out the whole
+/// text; an append job (`full == false`) only adds what the source grew by.
+pub(crate) struct ScanJob {
+    next_line: usize,
+    next_row: usize,
+    end_line: usize,
+    /// Display row the last scanned line starts at
+    last_line_row: usize,
+    full: bool,
+    /// The line the view is pinned to. Until the scan has passed it the old layout stays on
+    /// screen, since the row it ends up at is not known yet.
+    anchor: Option<usize>,
+    building: Option<Building>,
+    /// Move to the first match at or after the view as soon as one is found
+    #[cfg(feature = "search")]
+    jump: bool,
+    last_redraw: Instant,
+}
+
+impl ScanJob {
+    /// Percent of the lines scanned
+    fn percent(&self) -> usize {
+        (self.next_line * 100)
+            .checked_div(self.end_line)
+            .unwrap_or(100)
+    }
 }
 
 /// Holds all information and configuration about the pager during
@@ -182,6 +230,8 @@ pub struct PagerState {
     #[cfg(feature = "static_output")]
     pub(crate) run_no_overflow: bool,
     pub(crate) lines_to_row_map: LinesRowMap,
+    /// The rescan in progress, if any
+    pub(crate) scan_job: Option<ScanJob>,
     /// Value for follow mode.
     /// See [`follow_output`](crate::pager::Pager::follow_output) for more info on follow mode.
     pub(crate) follow_output: bool,
@@ -251,6 +301,7 @@ impl PagerState {
             rows,
             prefix_num: String::new(),
             lines_to_row_map: LinesRowMap::new(),
+            scan_job: None,
             follow_output: false,
             selection_anchor: None,
             help_state: None,
@@ -298,43 +349,122 @@ impl PagerState {
         Ok(ps)
     }
 
-    /// Scan the source from scratch and drop every cached row
+    /// Scan the source from scratch and drop every cached row, then wait for it to finish
     ///
     /// Call this whenever something changes how the whole text is laid out: the terminal size,
-    /// line numbers, wrapping, the search term or the data source itself.
+    /// line numbers, wrapping, the search term or the data source itself. The dynamic event
+    /// loop uses [`begin_rescan`](Self::begin_rescan) instead so the pager stays responsive.
     pub(crate) fn reformat_display(&mut self) {
-        self.screen.line_count = self.data_source.line_count();
+        self.begin_rescan(None);
+        self.finish_scan();
+    }
+
+    /// Run the rescan in progress to its end
+    pub(crate) fn finish_scan(&mut self) {
+        self.finish_scan_with(&mut CommandQueue::new_zero());
+    }
+
+    /// Run the rescan in progress to its end, queueing what it asks for
+    pub(crate) fn finish_scan_with(&mut self, command_queue: &mut CommandQueue) {
+        while self.scan_job.is_some() {
+            self.step_scan(None, command_queue);
+        }
+    }
+
+    /// The line the view is at, to pin it across a change of the layout
+    ///
+    /// Call this before changing anything that changes the layout, as it reads the old one.
+    pub(crate) fn capture_anchor(&self) -> Option<usize> {
+        match &self.scan_job {
+            Some(job) if job.building.is_some() => job.anchor,
+            _ => self.line_of_row(self.upper_mark),
+        }
+    }
+
+    /// Start scanning the source from scratch, keeping the view at line `anchor`
+    ///
+    /// Nothing is scanned yet: [`step_scan`](Self::step_scan) does the work in slices. Until
+    /// the scan reaches the anchor line the old rows stay on screen.
+    pub(crate) fn begin_rescan(&mut self, anchor: Option<usize>) {
+        let end_line = self.data_source.line_count();
+        let anchor = anchor
+            .or_else(|| self.scan_job.as_ref().and_then(|job| job.anchor))
+            .map(|line| line.min(end_line.saturating_sub(1)))
+            .filter(|&line| line > 0);
+
+        let mut job = ScanJob {
+            next_line: 0,
+            next_row: 0,
+            end_line,
+            last_line_row: 0,
+            full: true,
+            anchor,
+            building: None,
+            #[cfg(feature = "search")]
+            jump: false,
+            last_redraw: Instant::now(),
+        };
+        if anchor.is_some() {
+            job.building = Some(Building {
+                map: LinesRowMap::new(),
+                stats: ScanStats::default(),
+            });
+        } else {
+            self.reset_layout(end_line);
+        }
+        self.scan_job = Some(job);
+        self.format_prompt();
+    }
+
+    /// Like [`begin_rescan`](Self::begin_rescan), and move to the first match of the search
+    /// term at or after the view once it is found
+    #[cfg(feature = "search")]
+    pub(crate) fn begin_search_rescan(&mut self, anchor: Option<usize>) {
+        self.begin_rescan(anchor);
+        if let Some(job) = &mut self.scan_job {
+            job.jump = true;
+        }
+    }
+
+    /// Forget the layout so a scan can fill it again
+    fn reset_layout(&mut self, line_count: usize) {
+        self.screen.line_count = line_count;
         self.screen.row_count = 0;
         self.screen.max_line_length = 0;
         self.lines_to_row_map = LinesRowMap::new();
         #[cfg(feature = "search")]
         self.search_state.search_idx.clear();
-
-        self.scan(0, 0);
         self.screen.window.invalidate();
         self.screen.header.invalidate();
+    }
 
-        #[cfg(feature = "search")]
-        {
-            self.search_state.search_mark =
-                next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
-        }
-        self.format_prompt();
+    /// Whether the rows on screen belong to the layout before the rescan in progress
+    pub(crate) fn view_is_stale(&self) -> bool {
+        self.scan_job
+            .as_ref()
+            .is_some_and(|job| job.building.is_some())
+    }
+
+    /// Number of lines whose rows are known
+    fn scanned_lines(&self) -> usize {
+        self.scan_job
+            .as_ref()
+            .map_or(self.screen.line_count, |job| job.next_line)
     }
 
     /// Pick up what was appended to the source since the last scan
     ///
     /// Only the lines from the last one on are scanned again (the last line may have been
     /// unterminated and grown), and cached rows are only dropped when they overlap them. A
-    /// source that shrank, or one whose line number gutter got wider, needs a full
-    /// [`reformat_display`](Self::reformat_display) instead.
+    /// source that shrank, or one whose line number gutter got wider, needs a full rescan
+    /// instead. Like [`begin_rescan`](Self::begin_rescan) this only starts the job.
     pub(crate) fn refresh_from_source(&mut self) {
         let old_count = self.screen.line_count;
         let new_count = self.data_source.line_count();
         let gutter_changed = self.line_numbers.is_on()
             && minus_core::utils::digits(new_count) != minus_core::utils::digits(old_count);
         if new_count < old_count || gutter_changed {
-            self.reformat_display();
+            self.begin_rescan(self.capture_anchor());
             return;
         }
 
@@ -349,57 +479,184 @@ impl PagerState {
         };
 
         self.screen.line_count = new_count;
-        self.scan(from_line, first_row);
-
         if self.screen.window.end() > first_row {
             self.screen.window.invalidate();
         }
         if self.screen.header.end() > first_row {
             self.screen.header.invalidate();
         }
-        self.format_prompt();
+        self.scan_job = Some(ScanJob {
+            next_line: from_line,
+            next_row: first_row,
+            end_line: new_count,
+            last_line_row: first_row,
+            full: false,
+            anchor: None,
+            building: None,
+            #[cfg(feature = "search")]
+            jump: false,
+            last_redraw: Instant::now(),
+        });
     }
 
-    /// Scan lines `from_line..` of the source into the row map and the screen's statistics.
-    /// `from_row` is the display row `from_line` starts at.
-    fn scan(&mut self, from_line: usize, from_row: usize) {
+    /// Scan for up to `budget` (everything when `None`) and queue the redraws that are due
+    ///
+    /// Returns whether the job is finished.
+    pub(crate) fn step_scan(
+        &mut self,
+        budget: Option<Duration>,
+        command_queue: &mut CommandQueue,
+    ) -> bool {
+        let Some(mut job) = self.scan_job.take() else {
+            return true;
+        };
+        let started = Instant::now();
+        let mut moved = false;
+
+        while job.next_line < job.end_line {
+            let to = (job.next_line + SCAN_CHUNK).min(job.end_line);
+            self.scan_chunk(&mut job, to);
+            moved |= self.pass_anchor(&mut job);
+            #[cfg(feature = "search")]
+            {
+                moved |= self.jump_to_match(&mut job);
+            }
+            if budget.is_some_and(|b| started.elapsed() >= b) {
+                break;
+            }
+        }
+        let finished = job.next_line >= job.end_line;
+
+        if finished {
+            self.finish_job(&job, command_queue);
+        } else if job.full {
+            // Redraw at once while the screen isn't full yet, else only now and then
+            let filling = self.screen.row_count < self.upper_mark + self.rows;
+            if moved || filling || job.last_redraw.elapsed() >= SCAN_REDRAW {
+                job.last_redraw = Instant::now();
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            }
+            self.scan_job = Some(job);
+            self.format_prompt();
+        } else {
+            self.scan_job = Some(job);
+        }
+        finished
+    }
+
+    /// Scan lines `job.next_line..to` into whichever layout the job is filling
+    fn scan_chunk(&mut self, job: &mut ScanJob, to: usize) {
         let layout = RowLayout::new(
             self.line_numbers,
             self.cols,
             self.screen.line_wrapping,
-            self.screen.line_count,
+            job.end_line,
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
         );
-        let mut stats = ScanStats {
-            row_count: self.screen.row_count,
-            max_line_length: self.screen.max_line_length,
-            last_line_row: from_row,
+        if let Some(b) = &mut job.building {
+            scan_range(
+                self.data_source.as_ref(),
+                &layout,
+                job.next_line,
+                to,
+                job.next_row,
+                &mut b.map,
+                &mut b.stats,
+            );
+            job.next_row = b.stats.row_count;
+            job.last_line_row = b.stats.last_line_row;
+        } else {
+            let mut stats = ScanStats {
+                row_count: self.screen.row_count,
+                max_line_length: self.screen.max_line_length,
+                last_line_row: job.last_line_row,
+                #[cfg(feature = "search")]
+                search_idx: std::mem::take(&mut self.search_state.search_idx),
+            };
+            scan_range(
+                self.data_source.as_ref(),
+                &layout,
+                job.next_line,
+                to,
+                job.next_row,
+                &mut self.lines_to_row_map,
+                &mut stats,
+            );
+            self.screen.row_count = stats.row_count;
+            self.screen.max_line_length = stats.max_line_length;
             #[cfg(feature = "search")]
-            search_idx: std::mem::take(&mut self.search_state.search_idx),
-        };
-        scan_lines(
-            self.data_source.as_ref(),
-            &layout,
-            from_line,
-            from_row,
-            &mut self.lines_to_row_map,
-            &mut stats,
-        );
+            {
+                self.search_state.search_idx = stats.search_idx;
+            }
+            job.next_row = stats.row_count;
+            job.last_line_row = stats.last_line_row;
+        }
+        job.next_line = to;
+    }
 
-        self.screen.row_count = stats.row_count;
-        self.screen.max_line_length = stats.max_line_length;
+    /// Switch the screen to the new layout once the scan has passed the anchor line
+    ///
+    /// Returns whether it did.
+    fn pass_anchor(&mut self, job: &mut ScanJob) -> bool {
+        let (Some(anchor), true) = (job.anchor, job.next_line > job.anchor.unwrap_or(0)) else {
+            return false;
+        };
+        let Some(b) = job.building.take() else {
+            return false;
+        };
+        let layout = RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            job.end_line,
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        );
+        let row = b
+            .map
+            .row_of_line(self.data_source.as_ref(), &layout, anchor)
+            .unwrap_or(0);
+        self.lines_to_row_map = b.map;
+        self.screen.line_count = job.end_line;
+        self.screen.row_count = b.stats.row_count;
+        self.screen.max_line_length = b.stats.max_line_length;
         #[cfg(feature = "search")]
         {
-            self.search_state.search_idx = stats.search_idx;
+            self.search_state.search_idx = b.stats.search_idx;
         }
+        self.screen.window.invalidate();
+        self.screen.header.invalidate();
+        self.upper_mark = row;
+        job.anchor = None;
+        true
+    }
 
+    /// Move to the first match at or after the view, once there is one
+    ///
+    /// Returns whether the view moved.
+    #[cfg(feature = "search")]
+    fn jump_to_match(&mut self, job: &mut ScanJob) -> bool {
+        if !job.jump || job.building.is_some() {
+            return false;
+        }
+        let Some(&row) = self.search_state.search_idx.range(self.upper_mark..).next() else {
+            return false;
+        };
+        self.search_state.search_mark = self.search_state.search_idx.range(..row).count();
+        self.upper_mark = row;
+        job.jump = false;
+        true
+    }
+
+    /// Wrap up a job whose lines are all scanned
+    fn finish_job(&mut self, job: &ScanJob, command_queue: &mut CommandQueue) {
         // An open last line is the only one new data can merge into. Remember its rows and
         // content so the diff check can spot appends that don't change the line count.
         let count = self.screen.line_count;
         let open = count > 0 && !self.data_source.last_line_terminated();
         self.screen.unterminated = if open {
-            self.screen.row_count - stats.last_line_row
+            self.screen.row_count - job.last_line_row
         } else {
             0
         };
@@ -408,6 +665,27 @@ impl PagerState {
         } else {
             None
         };
+
+        #[cfg(feature = "search")]
+        {
+            let idx = &self.search_state.search_idx;
+            if job.jump && !idx.is_empty() {
+                // Nothing at or after the view: wrap to the first match
+                self.upper_mark = idx.iter().next().copied().unwrap_or(0);
+            } else if job.jump {
+                command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
+            }
+            self.search_state.search_mark =
+                next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
+        }
+        self.format_prompt();
+
+        if job.full || !self.follow_output {
+            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        } else {
+            command_queue.push_back(Command::Io(IoCommand::SetUpperMark(self.screen.row_count)));
+        }
+        command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
     }
 
     /// Format the rows `start..end` into the cache unless it already holds them
@@ -417,6 +695,9 @@ impl PagerState {
     /// cache; any other range gets a window of one extra page on each side so scrolling by
     /// a few rows stays cheap.
     pub(crate) fn ensure_rows(&mut self, start: usize, end: usize) {
+        if self.view_is_stale() {
+            return;
+        }
         let row_count = self.screen.row_count;
         let range = start..end.min(row_count);
         let frozen = self.frozen_rows();
@@ -519,6 +800,9 @@ impl PagerState {
 
         // And get the string that will contain the prefix_num
         let mut prefix_str = String::new();
+        if let Some(job) = self.scan_job.as_ref().filter(|job| job.full) {
+            write!(prefix_str, " scanning {}% ", job.percent()).unwrap();
+        }
         if !self.prefix_num.is_empty() {
             prefix_str.push(' ');
             prefix_str.push_str(&self.prefix_num);
@@ -665,12 +949,18 @@ impl PagerState {
 
     /// The first display row of line `line`, if there is such a line
     pub(crate) fn row_of_line(&self, line: usize) -> Option<usize> {
+        if line >= self.scanned_lines() {
+            return None;
+        }
         self.lines_to_row_map
             .row_of_line(self.data_source.as_ref(), &self.row_layout(), line)
     }
 
     /// The line that display row `row` belongs to, if there are any lines
     pub(crate) fn line_of_row(&self, row: usize) -> Option<usize> {
+        if self.scan_job.is_some() && row >= self.screen.row_count {
+            return None;
+        }
         self.lines_to_row_map
             .line_of_row(self.data_source.as_ref(), &self.row_layout(), row)
     }
@@ -1158,6 +1448,165 @@ mod tests {
 
     use parking_lot::Mutex;
 
+    /// 5000 lines, every third one wraps at 20 columns; line 3000 holds "needle"
+    fn sliced_state() -> PagerState {
+        let mut text = String::new();
+        for i in 0..5000 {
+            let needle = if i == 3000 { "needle " } else { "" };
+            let pad = if i % 3 == 0 {
+                " some padding that wraps around"
+            } else {
+                ""
+            };
+            writeln!(text, "{needle}line {i}{pad}").unwrap();
+        }
+        let mut ps = PagerState::new().unwrap();
+        ps.cols = 20;
+        ps.rows = 10;
+        ps.data_source = Box::new(InMemorySource::from(text));
+        ps
+    }
+
+    /// Run the rescan one chunk at a time, returning how many steps it took
+    fn step_to_end(ps: &mut PagerState) -> usize {
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        let mut steps = 0;
+        while !ps.step_scan(Some(std::time::Duration::ZERO), &mut queue) {
+            steps += 1;
+        }
+        steps
+    }
+
+    #[test]
+    fn a_sliced_scan_equals_a_blocking_one() {
+        #[cfg(feature = "search")]
+        let term = regex::Regex::new("pad+ing|1[0-9]{2} ").unwrap();
+        for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
+            let mut sliced = sliced_state();
+            sliced.line_numbers = line_numbers;
+            #[cfg(feature = "search")]
+            {
+                sliced.search_state.search_term = Some(term.clone());
+            }
+            let mut whole = sliced_state();
+            whole.line_numbers = line_numbers;
+            #[cfg(feature = "search")]
+            {
+                whole.search_state.search_term = Some(term.clone());
+            }
+
+            sliced.begin_rescan(None);
+            assert!(step_to_end(&mut sliced) >= 2, "ran in a single slice");
+            whole.reformat_display();
+
+            assert_eq!(sliced.screen.row_count, whole.screen.row_count);
+            assert_eq!(sliced.screen.max_line_length, whole.screen.max_line_length);
+            assert_eq!(sliced.all_rows(), whole.all_rows());
+            #[cfg(feature = "search")]
+            assert_eq!(
+                sliced.search_state.search_idx,
+                whole.search_state.search_idx
+            );
+        }
+    }
+
+    #[test]
+    fn the_view_stays_on_its_line_across_a_resize() {
+        let mut ps = sliced_state();
+        ps.reformat_display();
+        ps.upper_mark = ps.row_of_line(4000).unwrap();
+        let old_mark = ps.upper_mark;
+
+        let anchor = ps.capture_anchor();
+        assert_eq!(anchor, Some(4000));
+        ps.cols = 35;
+        ps.begin_rescan(anchor);
+        // Restarting keeps the pin: the second resize can't read the line from stale rows
+        let anchor = ps.capture_anchor();
+        ps.cols = 30;
+        ps.begin_rescan(anchor);
+
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.step_scan(Some(std::time::Duration::ZERO), &mut queue);
+        assert!(ps.view_is_stale());
+        assert_eq!(
+            ps.upper_mark, old_mark,
+            "the old view stays until the anchor is reached"
+        );
+
+        step_to_end(&mut ps);
+        assert!(!ps.view_is_stale());
+        assert_eq!(ps.line_of_row(ps.upper_mark), Some(4000));
+        assert_eq!(Some(ps.upper_mark), ps.row_of_line(4000));
+
+        let mut fresh = sliced_state();
+        fresh.cols = 30;
+        fresh.reformat_display();
+        assert_eq!(ps.screen.row_count, fresh.screen.row_count);
+        assert_eq!(Some(ps.upper_mark), fresh.row_of_line(4000));
+    }
+
+    #[test]
+    fn rows_are_scrollable_up_to_what_is_scanned() {
+        let mut ps = sliced_state();
+        ps.begin_rescan(None);
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.step_scan(Some(std::time::Duration::ZERO), &mut queue);
+
+        let known = ps.screen.row_count;
+        assert!(known > 0 && known < 5000);
+        assert!(ps.row_of_line(100).is_some());
+        assert_eq!(ps.row_of_line(4000), None);
+        assert_eq!(ps.line_of_row(known + 5), None);
+        ps.ensure_rows(0, ps.rows);
+        assert!(ps.screen.row(0).is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn a_search_jumps_when_it_finds_a_match_not_at_the_end() {
+        let mut ps = sliced_state();
+        ps.reformat_display();
+        ps.search_state.search_term = regex::Regex::new("need(le)").ok();
+
+        ps.begin_search_rescan(ps.capture_anchor());
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        while ps.upper_mark == 0 {
+            assert!(!ps.step_scan(Some(std::time::Duration::ZERO), &mut queue));
+        }
+        assert_eq!(Some(ps.upper_mark), ps.row_of_line(3000));
+        assert!(ps.scan_job.is_some(), "the scan goes on after the jump");
+
+        step_to_end(&mut ps);
+        assert_eq!(ps.search_state.search_idx.len(), 1);
+        assert_eq!(ps.search_state.search_mark, 0);
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn a_search_wraps_to_the_first_match_or_reports_none() {
+        use crate::minus_core::commands::Command;
+
+        let mut ps = sliced_state();
+        ps.reformat_display();
+        ps.upper_mark = ps.row_of_line(4000).unwrap();
+        ps.search_state.search_term = regex::Regex::new("line 1(2) ").ok();
+        ps.begin_search_rescan(ps.capture_anchor());
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.finish_scan_with(&mut queue);
+        assert_eq!(
+            Some(ps.upper_mark),
+            ps.row_of_line(12),
+            "{:?}",
+            ps.search_state.search_idx
+        );
+
+        ps.search_state.search_term = regex::Regex::new("abs(ent)").ok();
+        ps.begin_search_rescan(ps.capture_anchor());
+        ps.finish_scan_with(&mut queue);
+        assert!(queue.contains(&Command::SendMessage("Pattern not found".to_string())));
+    }
+
     #[test]
     fn incremental_refresh_matches_a_full_rescan() {
         // Chunks that end mid-line, merge into the open last line, wrap, and grow the number
@@ -1186,6 +1635,7 @@ mod tests {
 
                 if ps.source_changed(ps.data_source.as_ref()) {
                     ps.refresh_from_source();
+                    ps.finish_scan();
                 }
                 // Read the rows now and then so the window caches have something to drop
                 if step % 7 == 0 {
@@ -1214,6 +1664,7 @@ mod tests {
         source.lock().append("new line\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.refresh_from_source();
+        ps.finish_scan();
         assert_eq!(ps.screen.formatted_lines_count(), 1001);
         assert_eq!(ps.screen.row(0), Some("line 0"));
 
@@ -1221,6 +1672,7 @@ mod tests {
         ps.ensure_rows(995, 1001);
         source.lock().append("par");
         ps.refresh_from_source();
+        ps.finish_scan();
         assert_eq!(ps.screen.row(995), Some("line 995"));
 
         // The open last line is the only row that can change, and the window holding it is
@@ -1230,6 +1682,7 @@ mod tests {
         source.lock().append("tial\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.refresh_from_source();
+        ps.finish_scan();
         assert_eq!(ps.screen.row(995), None);
         ps.ensure_rows(995, 1002);
         assert_eq!(ps.screen.row(1001), Some("partial"));
@@ -1244,6 +1697,7 @@ mod tests {
 
         source.lock().replace("only\n");
         ps.refresh_from_source();
+        ps.finish_scan();
         assert_eq!(ps.all_rows(), ["only"]);
         assert_eq!(ps.screen.line_count, 1);
     }
@@ -1286,10 +1740,12 @@ mod tests {
         // Terminating a tail whose text stays the same is a change too
         source.lock().append("jkl");
         ps.refresh_from_source();
+        ps.finish_scan();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
         source.lock().append("\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.refresh_from_source();
+        ps.finish_scan();
         assert_eq!(ps.screen.unterminated, 0);
 
         // A complete source short-circuits the check

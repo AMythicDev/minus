@@ -40,7 +40,7 @@ pub fn handle_event(
                 return;
             }
             p.data_source = source;
-            p.reformat_display();
+            p.begin_rescan(None);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Exit) => {
@@ -53,6 +53,8 @@ pub fn handle_event(
             p.exit();
             is_exited.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        // The rows on screen are the old layout, which can't be scrolled
+        Command::UserInput(InputEvent::UpdateUpperMark(_)) if p.view_is_stale() => {}
         Command::UserInput(InputEvent::UpdateUpperMark(um)) => {
             command_queue.push_back(Command::Io(IoCommand::SetUpperMark(um)));
         }
@@ -148,15 +150,17 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateTermArea(c, r)) => {
+            let anchor = p.capture_anchor();
             p.rows = r;
             p.cols = c;
-            p.reformat_display();
+            p.begin_rescan(anchor);
             // Readjust the text wrapping for the new number of columns
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
+            let anchor = p.capture_anchor();
             p.line_numbers = l;
-            p.reformat_display();
+            p.begin_rescan(anchor);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Number(n)) => {
@@ -276,8 +280,9 @@ pub fn handle_event(
         }
 
         Command::UserInput(InputEvent::HorizontalScroll(val)) => {
+            let anchor = p.capture_anchor();
             p.screen.line_wrapping = val;
-            p.reformat_display();
+            p.begin_rescan(anchor);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
 
@@ -291,8 +296,9 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         Command::SetLineNumbers(ln) => {
+            let anchor = p.capture_anchor();
             p.line_numbers = ln;
-            p.reformat_display();
+            p.begin_rescan(anchor);
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::SetFrozenLines(n) => {
@@ -315,8 +321,9 @@ pub fn handle_event(
             }
         }
         Command::LineWrapping(lw) => {
+            let anchor = p.capture_anchor();
             p.screen.line_wrapping = lw;
-            p.reformat_display();
+            p.begin_rescan(anchor);
         }
         #[cfg(feature = "static_output")]
         Command::SetRunNoOverflow(val) => p.run_no_overflow = val,
@@ -334,9 +341,10 @@ pub fn handle_event(
             if sink.is_tty()
                 && let Ok(size) = crossterm::terminal::size()
             {
+                let anchor = p.capture_anchor();
                 p.cols = size.0 as usize;
                 p.rows = size.1 as usize;
-                p.reformat_display();
+                p.begin_rescan(anchor);
             }
             *p.output_sink.lock() = sink;
         }
@@ -376,6 +384,7 @@ pub fn handle_io_command(
         IoCommand::RedrawDisplay => {
             display::draw_full(&mut *out, p)?;
         }
+        IoCommand::SetUpperMark(_) if p.view_is_stale() => {}
         IoCommand::SetUpperMark(mut um) => {
             display::draw_for_change(out, p, &mut um)?;
             if p.is_at_eof(um) {
@@ -430,26 +439,24 @@ fn apply_search_query(
         return;
     };
 
-    p.reformat_display();
-    // If the query matched nothing, keep the current view and tell the user instead of jumping
-    if let Some(&upper_mark) = p
-        .search_state
-        .search_idx
-        .iter()
-        .nth(p.search_state.search_mark)
-    {
-        p.upper_mark = upper_mark;
-    } else {
-        command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
-    }
-    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+    // The scan moves the view to the first match, as soon as it finds one
+    let anchor = p.capture_anchor();
+    p.begin_search_rescan(anchor);
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::commands::{Command, IoCommand};
-    use super::handle_event;
+    /// Like [`super::handle_event`], then lets the rescan it may have started run to its end
+    fn handle_event(
+        ev: Command,
+        p: &mut PagerState,
+        command_queue: &mut CommandQueue,
+        is_exited: &Arc<AtomicBool>,
+    ) {
+        super::handle_event(ev, p, command_queue, is_exited);
+        p.finish_scan();
+    }
     use crate::{
         PagerState, input::InputEvent, minus_core::CommandQueue, source::InMemorySource,
         state::Selection,
@@ -901,12 +908,10 @@ mod tests {
             &mut ps,
             &mut command_queue,
         );
+        ps.finish_scan_with(&mut command_queue);
 
         assert_eq!(ps.upper_mark, 2);
-        assert_eq!(
-            command_queue.pop_front(),
-            Some(Command::Io(IoCommand::RedrawDisplay))
-        );
+        assert!(command_queue.contains(&Command::Io(IoCommand::RedrawDisplay)));
     }
 
     #[test]
@@ -933,12 +938,10 @@ mod tests {
             &mut ps,
             &mut command_queue,
         );
+        ps.finish_scan_with(&mut command_queue);
 
         assert!(ps.search_state.search_idx.is_empty());
         assert_eq!(ps.upper_mark, 1);
-        assert_eq!(
-            command_queue.pop_front(),
-            Some(Command::SendMessage("Pattern not found".to_string()))
-        );
+        assert!(command_queue.contains(&Command::SendMessage("Pattern not found".to_string())));
     }
 }
