@@ -70,9 +70,15 @@ pub enum InputEvent {
     Exit,
     /// The terminal was resized. Contains the new number of rows.
     UpdateTermArea(usize, usize),
-    /// Sent by movement keys like `Up` `Down`, `PageUp`, `PageDown`, 'g', `G` etc.
-    /// Contains the new value for the upper mark.
-    UpdateUpperMark(usize),
+    /// Scroll by this many display rows, up when negative.
+    ///
+    /// This needs no knowledge of how many rows the text has, so it works while minus is still
+    /// reading a huge text.
+    Scroll(isize),
+    /// Show the line with this number (counted from 0) at the top. Needs no scan.
+    GoToLine(usize),
+    /// Show the end of the text. Needs no scan.
+    GoToEnd,
     /// `Ctrl+L`, inverts the line number display. Contains the new value.
     UpdateLineNumber(LineNumbers),
     /// A number key has been pressed. This inner value is stored as a `char`.
@@ -114,83 +120,81 @@ pub enum InputEvent {
     /// This is similar to [`Pager::follow_output`](crate::pager::Pager::follow_output) except that
     /// this is used to control it from the user's side.
     FollowOutput(bool),
+    /// Show help message in the prompt area.
+    ShowHelp,
+}
+
+/// The number of rows the user typed before a movement key, 1 if none
+fn count(ps: &PagerState) -> isize {
+    rows(ps.prefix_num.parse::<usize>().unwrap_or(1))
+}
+
+fn rows(n: usize) -> isize {
+    isize::try_from(n).unwrap_or(isize::MAX)
 }
 
 /// Insert the default set of actions into the [`HashedEventRegister`]
-#[allow(clippy::module_name_repetitions)]
-#[cfg_attr(
-    docsrs,
-    deprecated = "See [#163](https://github.com/AMythicDev/minus/pull/163)."
-)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn generate_default_bindings(map: &mut HashedEventRegister) {
-    map.map_keys(&["q", "c-c"], |_, _| InputEvent::Exit);
+    map.map_keys(&["q", "c-c"], "quit", |_, _| InputEvent::Exit);
 
-    map.map_keys(&["up", "k"], |_, ps| {
-        let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(position))
+    map.map_keys(&["up", "k"], "scroll up", |_, ps| {
+        InputEvent::Scroll(-count(ps))
     });
-    map.map_keys(&["down", "j"], |_, ps| {
-        let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(position))
+    map.map_keys(&["down", "j"], "scroll down", |_, ps| {
+        InputEvent::Scroll(count(ps))
     });
-    map.map_keys(&["c-f"], |_, ps| {
+    map.map_keys(&["c-f"], "toggle follow", |_, ps| {
         InputEvent::FollowOutput(!ps.follow_output)
     });
-    map.map_keys(&["enter"], |_, ps| {
+    map.map_keys(&["enter"], "scroll lines", |_, ps| {
         if ps.message.is_some() {
             InputEvent::RestorePrompt
         } else {
-            let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-            InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(position))
+            InputEvent::Scroll(count(ps))
         }
     });
-    map.map_keys(&["u", "c-u"], |_, ps| {
-        let half_screen = ps.rows / 2;
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(half_screen))
+    map.map_keys(&["u", "c-u"], "half-page up", |_, ps| {
+        InputEvent::Scroll(-rows(ps.content_rows() / 2))
     });
-    map.map_keys(&["d", "c-d"], |_, ps| {
-        let half_screen = ps.rows / 2;
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(half_screen))
+    map.map_keys(&["d", "c-d"], "half-page down", |_, ps| {
+        InputEvent::Scroll(rows(ps.content_rows() / 2))
     });
-    map.map_keys(&["g", "home"], |_, _| InputEvent::UpdateUpperMark(0));
+    map.map_keys(&["g", "home"], "top", |_, _| InputEvent::GoToLine(0));
 
-    map.map_keys(&["s-g", "G"], |_, ps| {
-        let mut position = ps
-            .prefix_num
+    map.map_keys(&["s-g", "G"], "bottom", |_, ps| {
+        // Line numbering starts from 1 while lines are counted from 0. Without a number, go
+        // to the bottom. A line that does not exist also ends up there.
+        ps.prefix_num
             .parse::<usize>()
-            .unwrap_or(usize::MAX)
-            // Reduce 1 here, because line numbering starts from 1
-            // while upper_mark starts from 0
-            .saturating_sub(1);
-        if position == 0 {
-            position = usize::MAX;
-        }
-        // Get the exact row number where first row of this line is placed in
-        // [`PagerState::formatted_lines`] and jump to that location.If the line number does not
-        // exist, directly jump to the bottom of text.
-        let row_to_go = *ps
-            .lines_to_row_map
-            .get(position)
-            .unwrap_or(&(usize::MAX - 1));
-        InputEvent::UpdateUpperMark(row_to_go)
+            .map_or(InputEvent::GoToEnd, |n| {
+                InputEvent::GoToLine(n.saturating_sub(1))
+            })
     });
-    map.map_keys(&["pageup"], |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(ps.rows - 1))
+    map.map_keys(&["pageup"], "page up", |_, ps| {
+        InputEvent::Scroll(-rows(ps.content_rows()))
     });
-    map.map_keys(&["pagedown", "space"], |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.rows - 1))
+    map.map_keys(&["pagedown", "space"], "page down", |_, ps| {
+        InputEvent::Scroll(rows(ps.content_rows()))
     });
-    map.map_keys(&["c-l"], |_, ps| {
+    map.map_keys(&["c-l"], "toggle line numbers", |_, ps| {
         InputEvent::UpdateLineNumber(!ps.line_numbers)
     });
-    map.map_keys(&["end"], |_, _| InputEvent::UpdateUpperMark(usize::MAX - 1));
+    map.map_keys(&["end"], "bottom", |_, _| InputEvent::GoToEnd);
+
+    map.map_keys(&["s-m"], "help", |_, _| InputEvent::ShowHelp);
+
     #[cfg(feature = "search")]
     {
-        map.map_keys(&["/"], |_, _| InputEvent::Search(SearchMode::Forward));
-        map.map_keys(&["?"], |_, _| InputEvent::Search(SearchMode::Reverse));
-        map.map_keys(&["n"], |_, ps| {
+        map.map_keys(&["/"], "search forward", |_, _| {
+            InputEvent::Search(SearchMode::Forward)
+        });
+        map.map_keys(&["?"], "search backward", |_, _| {
+            InputEvent::Search(SearchMode::Reverse)
+        });
+        map.map_keys(&["n"], "next match", |_, ps| {
             let position = ps.prefix_num.parse::<isize>().unwrap_or(1);
+
             if ps.search_state.search_mode == SearchMode::Forward {
                 InputEvent::GoToMatch(position)
             } else if ps.search_state.search_mode == SearchMode::Reverse {
@@ -199,7 +203,7 @@ pub(crate) fn generate_default_bindings(map: &mut HashedEventRegister) {
                 InputEvent::Ignore
             }
         });
-        map.map_keys(&["p", "s-n"], |_, ps| {
+        map.map_keys(&["p", "s-n"], "previous match", |_, ps| {
             let position = ps.prefix_num.parse::<isize>().unwrap_or(1);
 
             if ps.search_state.search_mode == SearchMode::Forward {
@@ -212,12 +216,8 @@ pub(crate) fn generate_default_bindings(map: &mut HashedEventRegister) {
         });
     }
 
-    map.map_mouse(&["scroll:up"], |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))
-    });
-    map.map_mouse(&["scroll:down"], |_, ps| {
-        InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(5))
-    });
+    map.map_mouse(&["scroll:up"], |_, _| InputEvent::Scroll(-5));
+    map.map_mouse(&["scroll:down"], |_, _| InputEvent::Scroll(5));
     map.map_mouse(&["left:down"], |ev, _| {
         let Event::Mouse(MouseEvent { column, row, .. }) = ev else {
             unreachable!();
@@ -234,17 +234,17 @@ pub(crate) fn generate_default_bindings(map: &mut HashedEventRegister) {
     #[cfg(feature = "clipboard")]
     {
         map.map_mouse(&["left:up"], |_, _| InputEvent::CopySelection);
-        map.map_keys(&["y"], |_, _| InputEvent::CopySelection);
+        map.map_keys(&["y"], "copy selection", |_, _| InputEvent::CopySelection);
     }
 
-    map.map_keys(&["c-s-h", "c-h"], |_, ps| {
+    map.map_keys(&["c-s-h", "c-h"], "toggle line wrap", |_, ps| {
         InputEvent::HorizontalScroll(!ps.screen.line_wrapping)
     });
-    map.map_keys(&["h", "left"], |_, ps| {
+    map.map_keys(&["h", "left"], "scroll left", |_, ps| {
         let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
         InputEvent::UpdateLeftMark(ps.left_mark.saturating_sub(position))
     });
-    map.map_keys(&["l", "right"], |_, ps| {
+    map.map_keys(&["l", "right"], "scroll right", |_, ps| {
         let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
         InputEvent::UpdateLeftMark(ps.left_mark.saturating_add(position))
     });

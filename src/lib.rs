@@ -26,31 +26,82 @@
 //!
 //! See the docs for the respective items to learn more on its usage.
 //!
+//! # Data sources
+//!
+//! minus does not take your text, it reads it. The text lives in a [`DataSource`](source::DataSource) and minus asks
+//! it for the lines it needs to draw the screen. You can set the source by using [`Pager::set_data_source`].
+//! minus already comes with two builtin sources:
+//!
+//! * [`InMemorySource`](source::InMemorySource): text you build in your program. Append to it as
+//!   often as you like, from any thread. This is what the examples below use.
+//! * [`FileSource`](source::FileSource): pages a file without loading it. It indexes the file in
+//!   the background, so the first page is there at once even for gigabytes of text, and it
+//!   follows the file as it grows.
+//!
+//! ```rust,no_run
+//! use minus::{Pager, source::FileSource};
+//!
+//! # #[cfg(feature = "dynamic_output")]
+//! use minus::dynamic_paging;
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let pager = Pager::new();
+//!     pager.set_data_source(FileSource::open("/var/log/syslog")?)?;
+//!     # #[cfg(feature = "dynamic_output")]
+//!     dynamic_paging(pager)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! You can also implement your own custom data source. See the [source] module for more information.
+//!
+//! See `examples/custom-source.rs` for a complete program, and `examples/file-source.rs` for
+//! [`FileSource`](source::FileSource).
+//!
+//! Some things to know:
+//! * minus only reads from a source. If your text grows while the pager runs, grow it yourself
+//!   (an [`InMemorySource`](source::InMemorySource) handle cloned for the pager is the usual
+//!   way) and minus notices. Return `true` from [`DataSource::is_complete`](source::DataSource::is_complete) if it never will, to save
+//!   the checks.
+//! * Jumping to a line (`G`, `<n>G`), scrolling and resizing never wait for the whole text to be
+//!   read. Things that need every line (the longest line while horizontal scrolling, the number
+//!   of search matches) are worked out in the background, in short steps between key presses,
+//!   and show up when they are ready. The prompt shows a spinner while a search is looking,
+//!   then the match counter.
+//! * At most one million search matches are kept, so a pattern that matches every line of a huge
+//!   file can't use up memory.
+//! * [`FileSource`](source::FileSource) turns invalid UTF-8 into `U+FFFD`, reads very long lines
+//!   whole, keeps only a sparse line index (so finding a line reads up to 128 lines), and doesn't
+//!   notice a file that was replaced (as opposed to appended to or truncated).
+//!
 //! # Examples
 //!
 //! ## Threads
 //!
 //! ```rust,no_run
+//! use minus::{MinusError, Pager, source::InMemorySource};
 //! use std::{
-//!     fmt::Write,
 //!     thread::{spawn, sleep},
 //!     time::Duration
 //! };
 //!
 //! # #[cfg(feature = "dynamic_output")]
 //! use minus::dynamic_paging;
-//! use minus::{MinusError, Pager};
 //!
 //! fn main() -> Result<(), MinusError> {
-//!     // Initialize the pager
+//!     // Initialize the pager with a shared in-memory source
+//!     let source = InMemorySource::new();
 //!     let mut pager = Pager::new();
+//!     # #[cfg(feature = "dynamic_output")]
+//!     pager.set_data_source(source.clone())?;
 //!     // Run the pager in a separate thread
 //!     let pager2 = pager.clone();
 //!     # #[cfg(feature = "dynamic_output")]
 //!     let pager_thread = spawn(move || dynamic_paging(pager2));
 //!
 //!     for i in 0..=100_u32 {
-//!         writeln!(pager, "{}", i);
+//!         // Feed the source; minus polls it and updates the display
+//!         source.append(&format!("{i}\n"));
 //!         sleep(Duration::from_millis(100));
 //!     }
 //!     # #[cfg(feature = "dynamic_output")]
@@ -62,24 +113,25 @@
 //! ## tokio
 //!
 //! ```rust,no_run
+//! use minus::{MinusError, Pager, source::InMemorySource};
 //! use std::time::Duration;
-//! use std::fmt::Write;
 //!
 //! # #[cfg(feature = "dynamic_output")]
 //! use minus::dynamic_paging;
-//! use minus::{MinusError, Pager};
 //!
 //! use tokio::{join, task::spawn_blocking, time::sleep};
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), MinusError> {
-//!     // Initialize the pager
+//!     // Initialize the pager with a shared in-memory source
+//!     let source = InMemorySource::new();
 //!     let mut pager = Pager::new();
-//!     // Asynchronously send data to the pager
+//!     # #[cfg(feature = "dynamic_output")]
+//!     pager.set_data_source(source.clone())?;
+//!     // Asynchronously feed the source; minus polls it and updates the display
 //!     let increment = async {
-//!         let mut pager = pager.clone();
 //!         for i in 0..=100_u32 {
-//!             writeln!(pager, "{}", i);
+//!             source.append(&format!("{i}\n"));
 //!             sleep(Duration::from_millis(100)).await;
 //!         }
 //!         Result::<_, MinusError>::Ok(())
@@ -102,6 +154,7 @@
 //!
 //! ## Static output
 //! ```rust,no_run
+//! use minus::source::InMemorySource;
 //! use std::fmt::Write;
 //!
 //! # #[cfg(feature = "static_output")]
@@ -109,12 +162,15 @@
 //! use minus::{MinusError, Pager};
 //!
 //! fn main() -> Result<(), MinusError> {
-//!     // Initialize a default static configuration
-//!     let mut output = Pager::new();
-//!     // Push numbers blockingly
+//!     // Build the source holding the text
+//!     let mut source = InMemorySource::new();
 //!     for i in 0..=30 {
-//!         writeln!(output, "{}", i)?;
+//!         writeln!(source, "{}", i)?;
 //!     }
+//!     // Initialize a default static configuration
+//!     let output = Pager::new();
+//!     # #[cfg(feature = "static_output")]
+//!     output.set_data_source(source)?;
 //!     // Run the pager
 //!     # #[cfg(feature = "static_output")]
 //!     minus::page_all(output)?;
@@ -135,6 +191,7 @@
 //!
 //! | Action              | Description                                                                  |
 //! |---------------------|------------------------------------------------------------------------------|
+//! | Ctrl+m              | Show help                                                                    |
 //! | Ctrl+C/q            | Quit the pager                                                               |
 //! | \[n\] Arrow Up/k    | Scroll up by n number of line(s). If n is omitted, scroll up by 1 line       |
 //! | \[n\] Arrow Down/j  | Scroll down by n number of line(s). If n is omitted, scroll down by 1 line   |
@@ -158,7 +215,7 @@
 //! | Esc                 | Cancel search input                                                          |
 //! | n                   | Go to the next search match                                                  |
 //! | N                   | Go to the next previous match                                                |
-//! | p                   | Go to the next previous match (alternate keybinding)                            |
+//! | p                   | Go to the next previous match (alternate keybinding)                         |
 //!
 //! End-applications are free to change these bindings to better suit their needs. See docs for
 //! `map_*` and `clear_*` functions in [Pager] on how to customize them.
@@ -186,9 +243,11 @@
 //! [follow-mode]: struct.Pager.html#method.follow_output
 //! [paging]: https://en.wikipedia.org/wiki/Terminal_pager
 //! [README]: https://github.com/arijit79/minus#motivation
+mod cursor;
 #[cfg(feature = "dynamic_output")]
 mod dynamic_pager;
 pub mod error;
+pub mod help;
 pub mod hooks;
 pub mod input;
 #[path = "core/mod.rs"]
@@ -198,6 +257,8 @@ pub mod screen;
 #[cfg(feature = "search")]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
 pub mod search;
+pub mod sink;
+pub mod source;
 pub mod state;
 #[cfg(feature = "static_output")]
 mod static_pager;
@@ -211,8 +272,10 @@ pub use minus_core::RunMode;
 #[cfg(feature = "search")]
 pub use search::SearchMode;
 
+pub use cursor::ViewCursor;
 pub use error::MinusError;
 pub use pager::Pager;
+pub use sink::OutputSink;
 pub use state::PagerState;
 
 /// A convenient type for `Vec<Box<dyn FnMut() + Send + Sync + 'static>>`
@@ -264,6 +327,16 @@ pub enum LineNumbers {
 
 impl LineNumbers {
     const EXTRA_PADDING: usize = 5;
+
+    /// Columns taken by the line number gutter: the number, a '.', and trailing spaces
+    pub(crate) const fn gutter_width(digits: usize) -> usize {
+        digits + Self::EXTRA_PADDING + 2
+    }
+
+    /// Columns left for wrapped text next to the gutter (one spare column is kept free)
+    pub(crate) const fn wrap_cols(cols: usize, digits: usize) -> usize {
+        cols.saturating_sub(Self::gutter_width(digits) + 1)
+    }
 
     /// Returns `true` if `self` can be inverted (i.e, `!self != self`), see
     /// the documentation for the variants to know if they are invertible or

@@ -51,10 +51,12 @@
 //! pager.set_incremental_search_condition(Box::new(|_, _| true)).unwrap();
 //! ```
 
-use crate::minus_core::utils::{LinesRowMap, display, term};
-use crate::screen::Screen;
+use crate::cursor::ViewCursor;
+use crate::minus_core::utils::{display, term};
+use crate::screen::{RowLayout, Screen, rows_from};
+use crate::source::DataSource;
 use crate::{LineNumbers, PagerState};
-use crate::{error::MinusError, minus_core::utils, screen};
+use crate::error::MinusError;
 use crossterm::{
     cursor,
     style::Attribute,
@@ -66,7 +68,6 @@ use rustyline::highlight::{CmdKind, Highlighter};
 use rustyline::hint::Hinter;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Editor, Helper, error::ReadlineError};
-use std::collections::BTreeSet;
 use std::{
     borrow::Cow,
     convert::TryInto,
@@ -81,6 +82,7 @@ static ANSI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("[\\u001b\\u009b]\\[[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]")
         .unwrap()
 });
+
 
 #[derive(Clone, Copy, Debug, Default, Eq)]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
@@ -126,49 +128,57 @@ pub struct SearchOpts<'a> {
 pub struct IncrementalSearchOpts<'a> {
     /// Current status of line numbering
     pub line_numbers: LineNumbers,
-    /// Value of [`PagerState::upper_mark`] before starting of search prompt
-    pub initial_upper_mark: usize,
+    /// Value of [`PagerState::view`] before starting of search prompt
+    pub initial_view: ViewCursor,
     /// Reference to [`PagerState::screen`]
     pub screen: &'a Screen,
-    /// Cached map from logical lines to formatted rows.
-    pub lines_to_row_map: &'a LinesRowMap,
-    /// Value of [`PagerState::upper_mark`] before starting of search prompt
+    /// The data source of the pager
+    pub source: &'a dyn DataSource,
+    /// Value of [`PagerState::left_mark`] before starting of search prompt
     pub initial_left_mark: usize,
-    /// Value of [`PagerState::cols`]
-    cols: usize,
-    /// Value of [`PagerState::rows`] - 1 and 0 if rows is 0.
-    writable_rows: usize,
+    /// Rows available to scrollable content: terminal rows minus the prompt and the frozen header
+    content_rows: usize,
+    /// Rows of the sticky header that stay on screen
+    frozen_rows: usize,
+    /// The first and last views the pager can be at, which a match is brought into
+    views: (ViewCursor, ViewCursor),
+    /// How the text of [`Self::screen`] is laid out into rows
+    layout: RowLayout<'a>,
 }
 
 impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
     fn from(ps: &'a PagerState) -> Self {
         Self {
             line_numbers: ps.line_numbers,
-            initial_upper_mark: ps.upper_mark,
+            initial_view: ps.view,
             screen: &ps.screen,
-            lines_to_row_map: &ps.lines_to_row_map,
+            source: ps.data_source.as_ref(),
             initial_left_mark: ps.left_mark,
-            cols: ps.cols,
-            writable_rows: ps.rows.saturating_sub(1),
+            content_rows: ps.content_rows(),
+            frozen_rows: ps.frozen_rows(),
+            views: (ps.first_view(), ps.last_view()),
+            layout: ps.layout(),
         }
     }
 }
 
 impl IncrementalSearchOpts<'_> {
-    const fn line_number_digits(&self) -> usize {
-        utils::digits(self.screen.line_count())
+    /// `count` formatted rows from `from`, formatted from the source
+    fn rows(&self, from: ViewCursor, count: usize) -> Vec<String> {
+        rows_from(self.source, &self.layout, from, count)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
     }
 }
 
 #[allow(clippy::fallible_impl_from)]
 impl<'a> From<&'a PagerState> for SearchOpts<'a> {
     fn from(ps: &'a PagerState) -> Self {
-        let incremental_search_options = IncrementalSearchOpts::from(ps);
-
         Self {
             rows: ps.rows.try_into().unwrap(),
             cols: ps.cols.try_into().unwrap(),
-            incremental_search_options: Some(incremental_search_options),
+            incremental_search_options: Some(IncrementalSearchOpts::from(ps)),
             compiled_regex: None,
             search_mode: ps.search_state.search_mode,
         }
@@ -199,155 +209,59 @@ fn line_matches_query(line: &str, query: &Regex) -> bool {
     query.is_match(stripped.as_ref())
 }
 
-fn preview_line<'a>(
-    iso: &IncrementalSearchOpts<'a>,
+/// The first row matching `query` at or after `from`, wrapping around to the start of the text
+fn first_match(
+    iso: &IncrementalSearchOpts<'_>,
+    layout: &RowLayout<'_>,
     query: &Regex,
-    line_idx: usize,
-    line: &'a str,
-    visible_lines: &mut Vec<Cow<'a, str>>,
-    upper_mark: &mut Option<usize>,
-    wrapped: bool,
-) {
-    // Skip all lines that don't have any match
-    if upper_mark.is_none() && !line_matches_query(line, query) {
-        return;
-    }
-
-    let row_start = *iso.lines_to_row_map.get(line_idx).unwrap_or(&0);
-    let mut match_row_idx = None;
-    let formatted_rows = screen::format_line(
-        line,
-        iso.line_number_digits(),
-        line_idx,
-        iso.line_numbers,
-        iso.cols,
-        iso.screen.line_wrapping,
-    );
-
-    let mut formatted_rows = screen::format_search_rows(formatted_rows, Some(query))
-        .enumerate()
-        .map(|(i, (sfr, is_match))| {
-            if is_match {
-                if wrapped || row_start + i >= iso.initial_upper_mark {
-                    match_row_idx = Some(row_start + i);
-                }
-                Cow::Owned(sfr.to_string())
-            } else {
-                iso.screen.formatted_lines.get(row_start + i).map_or_else(
-                    || Cow::Owned(sfr.to_string()),
-                    |s| Cow::Borrowed(s.as_str()),
-                )
+    from: ViewCursor,
+) -> Option<ViewCursor> {
+    let count = layout.line_count;
+    let start = from.line.min(count.saturating_sub(1));
+    let ranges = [start..count, 0..start + 1];
+    for (part, range) in ranges.into_iter().enumerate() {
+        let first = range.start;
+        for (idx, line) in range.clone().zip(iso.source.lines(range)) {
+            // Skip all lines that don't have any match
+            if !line_matches_query(&line, query) {
+                continue;
             }
-        })
-        .collect::<Vec<Cow<str>>>();
-
-    if upper_mark.is_none() {
-        if match_row_idx.is_none() {
-            return;
+            let mut matches = Vec::new();
+            layout.find_matches(&line, idx, &mut matches);
+            // Rows of the view's own line that are above it come last, in the wrap-around
+            let found = if part == 0 && idx == first {
+                matches.iter().find(|&&at| at >= from)
+            } else {
+                matches.first()
+            };
+            if let Some(&found) = found {
+                return Some(found);
+            }
         }
-        let match_row_idx = match_row_idx.unwrap();
-        let skip_rows = match_row_idx.saturating_sub(row_start);
-        *upper_mark = Some(match_row_idx);
-        visible_lines.extend(formatted_rows.drain(skip_rows..));
-    } else {
-        visible_lines.append(&mut formatted_rows);
     }
-
-    if visible_lines.len() >= iso.writable_rows {
-        visible_lines.truncate(iso.writable_rows);
-    }
+    None
 }
 
-fn incremental_preview<'a>(
-    iso: &IncrementalSearchOpts<'a>,
-    query: &'a Regex,
-) -> Option<Vec<Cow<'a, str>>> {
-    if iso.writable_rows == 0 {
+/// The rows of the page the search would jump to, if the query matches anything
+fn incremental_preview(iso: &IncrementalSearchOpts<'_>, query: &Regex) -> Option<Vec<String>> {
+    if iso.content_rows == 0 {
         return None;
     }
-
-    let start_line_idx = iso
-        .lines_to_row_map
-        .row_to_line(iso.initial_upper_mark)?
-        .saturating_sub(1);
-
-    let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.writable_rows);
-    let mut upper_mark = None;
-
-    for (line_idx, line) in iso
-        .screen
-        .orig_text
-        .lines()
-        .enumerate()
-        .skip(start_line_idx)
-    {
-        preview_line(
-            iso,
-            query,
-            line_idx,
-            line,
-            &mut visible_lines,
-            &mut upper_mark,
-            false,
-        );
-        if visible_lines.len() >= iso.writable_rows {
-            break;
-        }
-    }
-
-    // visible_lines places the first search march as its first element. However if the match is
-    // near the EOF, it might not fill up completely and show blank lines on the display.
-    // We fix this by filling visible_lines by as many rows such that a pageful of data can be
-    // displayed.
-    if let Some(um) = upper_mark
-        && visible_lines.len() < iso.writable_rows
-    {
-        let start = iso
-            .screen
-            .formatted_lines_count()
-            .saturating_sub(iso.writable_rows);
-        let to_insert = um.saturating_sub(start);
-        let shift = visible_lines.len();
-
-        visible_lines.extend(
-            iso.screen
-                .formatted_lines
-                .iter()
-                .skip(start)
-                .take(to_insert)
-                .map(Into::into),
-        );
-        visible_lines.rotate_left(shift);
-    }
-
-    if upper_mark.is_none() {
-        for (line_idx, line) in iso
-            .screen
-            .orig_text
-            .lines()
-            .enumerate()
-            .take(start_line_idx)
-        {
-            preview_line(
-                iso,
-                query,
-                line_idx,
-                line,
-                &mut visible_lines,
-                &mut upper_mark,
-                true,
-            );
-            if visible_lines.len() >= iso.writable_rows {
-                break;
-            }
-        }
-    }
-
-    if upper_mark.is_some() {
-        Some(visible_lines)
-    } else {
-        None
-    }
+    let layout = RowLayout {
+        search_term: Some(query),
+        ..iso.layout
+    };
+    let found = first_match(iso, &layout, query, iso.initial_view)?;
+    // A match inside the sticky header can't be scrolled to, and one near the end can only be
+    // shown with the page that ends the text
+    let (first, last) = iso.views;
+    let view = found.max(first).min(last);
+    Some(
+        rows_from(iso.source, &layout, view, iso.content_rows)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect(),
+    )
 }
 
 /// Runs the incremental search
@@ -371,11 +285,6 @@ where
     let Some(iso) = so.incremental_search_options.as_ref() else {
         return Ok(());
     };
-    let screen = iso.screen;
-    let line_numbers = iso.line_numbers;
-    let initial_upper_mark = iso.initial_upper_mark;
-    let initial_left_mark = iso.initial_left_mark;
-
     // Check if we can continue forward with incremental search
     let should_proceed = so.compiled_regex.is_some() && incremental_search_condition(so, line);
 
@@ -383,49 +292,59 @@ where
     // This is an important bit when running incremental search.It reset the terminal screen to
     // display the lines from the same location and in the same way as before the search even
     // started. Basically print it exactly how it looked before pressing `/` or `?`,
-    let reset_screen = |out: &mut O, so: &SearchOpts<'_>| -> crate::Result {
-        display::write_text_checked(
-            out,
-            &screen.formatted_lines,
-            initial_upper_mark,
-            so.rows.into(),
-            so.cols.into(),
-            screen.line_wrapping,
-            initial_left_mark,
-            line_numbers,
-            screen.line_count(),
-        )?;
-        Ok(())
+    let reset_screen = |out: &mut O| -> crate::Result {
+        draw_preview(out, iso, so, iso.rows(iso.initial_view, iso.content_rows))
     };
 
     // If the query prior to the current one had a successful incremental search run and now the
     // current query isn't a valid regex or the incremental search condition has returned false
     // then
     if !should_proceed {
-        reset_screen(out, so)?;
-        return Ok(());
+        return reset_screen(out);
     }
 
     let query = so.compiled_regex.as_ref().unwrap();
 
-    let Some(visible_lines) = incremental_preview(iso, query) else {
-        reset_screen(out, so)?;
-        return Ok(());
-    };
+    match incremental_preview(iso, query) {
+        Some(visible_lines) => draw_preview(out, iso, so, visible_lines),
+        None => reset_screen(out),
+    }
+}
 
-    // Draw the incrementally searched lines from upper mark
-    display::write_text_checked(
-        out,
-        &visible_lines,
-        0,
-        so.rows.into(),
-        so.cols.into(),
-        iso.screen.line_wrapping,
-        iso.initial_left_mark,
-        iso.line_numbers,
-        iso.screen.line_count(),
-    )?;
+/// Draw the sticky header followed by `page` as the whole screen
+fn draw_preview(
+    out: &mut impl Write,
+    iso: &IncrementalSearchOpts<'_>,
+    so: &SearchOpts<'_>,
+    page: Vec<String>,
+) -> crate::Result {
+    let writable = usize::from(so.rows).saturating_sub(1);
+    let rows: Vec<Cow<str>> = iso
+        .rows(ViewCursor::TOP, iso.frozen_rows)
+        .into_iter()
+        .chain(page)
+        .take(writable)
+        .map(|row| {
+            if iso.screen.line_wrapping {
+                Cow::Owned(row)
+            } else {
+                Cow::Owned(
+                    display::crop_for_horizontal_scroll(
+                        &row,
+                        usize::from(so.cols),
+                        iso.initial_left_mark,
+                        iso.line_numbers.is_on(),
+                        iso.layout.line_count,
+                    )
+                    .into_owned(),
+                )
+            }
+        })
+        .collect();
 
+    term::move_cursor(out, 0, 0, false)?;
+    term::clear_entire_screen(out, false)?;
+    display::write_raw_lines(out, &rows, Some("\r"))?;
     Ok(())
 }
 
@@ -562,19 +481,17 @@ pub(crate) fn fetch_input(
 pub(crate) fn highlight_matches_args<'a, 'b>(
     line: &'a str,
     query: &'b Regex,
-    accurate: bool,
 ) -> HighlightMatchesArgs<'a, 'b> {
     let stripped_str = ANSI_REGEX.replace_all(line, "");
     let is_match = query.is_match(&stripped_str);
     HighlightMatchesArgs {
         line,
         query,
-        accurate,
         is_match,
     }
 }
 
-fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool) -> String {
+fn highlight_line_matches_ansi(line: &str, query: &regex::Regex) -> String {
     let stripped_str = ANSI_REGEX.replace_all(line, "");
 
     // if it doesn't match, don't even try. Just return.
@@ -632,7 +549,7 @@ fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool)
         // its position in the stripped string to the total length of the ansi escapes
         // (both highlighting and the ones from the original string).
         // TODO: Add more docs to this
-        let mut pos = if !accurate && match_count % 2 == 1 {
+        let mut pos = if match_count % 2 == 1 {
             // INFO: Its safe to unwrap here
             matches.get(match_count).unwrap()
                 + NORMAL.len()
@@ -657,24 +574,9 @@ fn highlight_line_matches_ansi(line: &str, query: &regex::Regex, accurate: bool)
     inverted
 }
 
-/// Highlights the search match
-///
-/// The first return value returns the line that has all the search matches highlighted
-/// The second tells whether a search match was actually found
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn highlight_line_matches(
-    line: &str,
-    query: &regex::Regex,
-    accurate: bool,
-) -> (String, bool) {
-    let highlighted = highlight_matches_args(line, query, accurate);
-    (highlighted.to_string(), highlighted.is_match)
-}
-
 pub(crate) struct HighlightMatchesArgs<'a, 'b> {
     line: &'a str,
     query: &'b Regex,
-    accurate: bool,
     is_match: bool,
 }
 
@@ -694,173 +596,22 @@ impl fmt::Display for HighlightMatchesArgs<'_, '_> {
             return f.write_str(&self.line[last..]);
         }
 
-        f.write_str(&highlight_line_matches_ansi(
-            self.line,
-            self.query,
-            self.accurate,
-        ))
+        f.write_str(&highlight_line_matches_ansi(self.line, self.query))
     }
-}
-
-/// Returns the position of the nth search match relative to `upper_mark`.
-///
-/// This function will return the index of the nth search match present in
-/// [`PagerState::search_state::search_idx`] relative to `upper_mark`.
-/// - If `jump` is a strictly positive value, the returned index will be strictly `jump` matches
-///   ahead `upper_mark`.
-/// - If `jump` is a strictly negative value, the returned index will be strictly `jump` matches
-///   before.`upper_mark`.
-/// - If `jump` is 0, the returned index will be at `upper_mark` if it contains a search match or
-///   the next match immediately after `upper_mark` (after in this context depends on the direction).
-#[must_use]
-pub(crate) fn nth_match(
-    search_idx: &BTreeSet<usize>,
-    upper_mark: usize,
-    jump: isize,
-    direction: SearchMode,
-) -> Option<usize> {
-    if search_idx.is_empty() {
-        return None;
-    }
-
-    let nearest_idx = match (jump, direction) {
-        (1.., _) => search_idx.iter().position(|i| *i > upper_mark),
-        (0, SearchMode::Forward) => search_idx.iter().position(|i| *i >= upper_mark),
-        (0, SearchMode::Reverse) => search_idx.iter().rposition(|i| *i <= upper_mark),
-        (..=-1, _) => search_idx.iter().rposition(|i| *i < upper_mark),
-        (_, SearchMode::Unknown) => unreachable!(),
-    };
-
-    let last_idx = search_idx.len().saturating_sub(1).cast_signed();
-    let fallback_idx = match (jump, direction) {
-        (1.., _) | (0, SearchMode::Forward) => last_idx,
-        (..=-1, _) | (0, SearchMode::Reverse) => 0,
-        (_, SearchMode::Unknown) => unreachable!(),
-    };
-    let mut start_idx = nearest_idx.map_or(fallback_idx, usize::cast_signed);
-    if jump > 0 {
-        start_idx += jump - 1;
-    } else if jump < 0 {
-        start_idx += jump + 1;
-    }
-
-    start_idx = start_idx.clamp(0, last_idx);
-
-    Some(start_idx.cast_unsigned())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
-    use super::SearchMode;
-
-    fn search_idx() -> std::collections::BTreeSet<usize> {
-        BTreeSet::from([2, 10, 15, 17, 50])
-    }
-
-    #[test]
-    fn nth_match_returns_none_for_empty_search_index() {
-        let search_idx = std::collections::BTreeSet::new();
-        assert_eq!(
-            super::nth_match(&search_idx, 10, 1, SearchMode::Forward),
-            None
-        );
-    }
-
-    #[test]
-    fn nth_match_zero_jump_forward_returns_match_at_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 10, 0, SearchMode::Forward),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn nth_match_zero_jump_forward_returns_next_match_after_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 11, 0, SearchMode::Forward),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn nth_match_zero_jump_reverse_returns_match_at_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 10, 0, SearchMode::Reverse),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn nth_match_zero_jump_reverse_returns_previous_match_before_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 11, 0, SearchMode::Reverse),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn nth_match_positive_jump_moves_strictly_ahead_of_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 10, 1, SearchMode::Forward),
-            Some(2)
-        );
-        assert_eq!(
-            super::nth_match(&search_idx, 10, 2, SearchMode::Forward),
-            Some(3)
-        );
-    }
-
-    #[test]
-    fn nth_match_negative_jump_moves_strictly_before_upper_mark() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 17, -1, SearchMode::Reverse),
-            Some(2)
-        );
-        assert_eq!(
-            super::nth_match(&search_idx, 17, -2, SearchMode::Reverse),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn nth_match_clamps_to_first_match_when_reverse_search_has_no_previous_match() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 1, 0, SearchMode::Reverse),
-            Some(0)
-        );
-        assert_eq!(
-            super::nth_match(&search_idx, 1, -1, SearchMode::Reverse),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn nth_match_clamps_to_last_match_when_forward_search_has_no_later_match() {
-        let search_idx = search_idx();
-        assert_eq!(
-            super::nth_match(&search_idx, 100, 0, SearchMode::Forward),
-            Some(4)
-        );
-        assert_eq!(
-            super::nth_match(&search_idx, 100, 1, SearchMode::Forward),
-            Some(4)
-        );
-    }
-
     #[allow(clippy::trivial_regex)]
     mod highlighting {
-        use crate::search::{INVERT, NORMAL, highlight_line_matches};
+        use crate::search::{INVERT, NORMAL, highlight_matches_args};
         use crossterm::style::Attribute;
         use regex::Regex;
+
+        fn highlight_line_matches(line: &str, query: &Regex) -> (String, bool) {
+            let h = highlight_matches_args(line, query);
+            (h.to_string(), h.is_match)
+        }
 
         // generic escape code
         const ESC: &str = "\x1b[34m";
@@ -882,30 +633,25 @@ eros.",
                     noinverse = Attribute::NoReverse
                 );
 
-                assert_eq!(highlight_line_matches(&line, &pat, false).0, result);
+                assert_eq!(highlight_line_matches(&line, &pat).0, result);
             }
 
             #[test]
             fn no_match() {
                 let orig = "no match";
-                let res = highlight_line_matches(orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(orig, &Regex::new("test").unwrap());
                 assert_eq!(res.0, orig.to_string());
             }
 
             #[test]
             fn single_match_no_esc() {
-                let res =
-                    highlight_line_matches("this is a test", &Regex::new(" a ").unwrap(), false);
+                let res = highlight_line_matches("this is a test", &Regex::new(" a ").unwrap());
                 assert_eq!(res.0, format!("this is{} a {}test", *INVERT, *NORMAL));
             }
 
             #[test]
             fn multi_match_no_esc() {
-                let res = highlight_line_matches(
-                    "test another test",
-                    &Regex::new("test").unwrap(),
-                    false,
-                );
+                let res = highlight_line_matches("test another test", &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("{i}test{n} another {i}test{n}", i = *INVERT, n = *NORMAL)
@@ -919,7 +665,6 @@ eros.",
                 let res = highlight_line_matches(
                     &format!("{ESC}color{NONE} and test"),
                     &Regex::new("test").unwrap(),
-                    false,
                 );
                 assert_eq!(
                     res.0,
@@ -930,7 +675,7 @@ eros.",
             #[test]
             fn esc_pair_end_in_match() {
                 let orig = format!("this {ESC}is a te{NONE}st");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this {}is a {}test{}{}", ESC, *INVERT, *NORMAL, NONE)
@@ -940,7 +685,7 @@ eros.",
             #[test]
             fn esc_pair_start_in_match() {
                 let orig = format!("this is a te{ESC}st again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is a {}test{}{ESC} again{}", *INVERT, *NORMAL, NONE)
@@ -950,7 +695,7 @@ eros.",
             #[test]
             fn esc_pair_around_match() {
                 let orig = format!("this is {ESC}a test again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is {}a {}test{} again{}", ESC, *INVERT, *NORMAL, NONE)
@@ -960,7 +705,7 @@ eros.",
             #[test]
             fn esc_pair_within_match() {
                 let orig = format!("this is a t{ESC}es{NONE}t again");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!("this is a {}test{}{ESC}{NONE} again", *INVERT, *NORMAL)
@@ -970,7 +715,7 @@ eros.",
             #[test]
             fn multi_escape_match() {
                 let orig = format!("this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), false);
+                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap());
                 assert_eq!(
                     res.0,
                     format!(
@@ -983,96 +728,74 @@ eros.",
                 );
             }
         }
-        mod accurate {
-            use super::*;
-            #[test]
-            fn correct_ascii_sequence_placement() {
-                let orig = format!(
-                    "{ESC}test{NONE} this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test",
-                );
+    }
 
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!(
-                        "{i}{e}test{n}{nn} this {e}is a {i}te{NONE}st{n} again {e}yeah{nn} {i}test{n}",
-                        e = ESC,
-                        i = *INVERT,
-                        n = *NORMAL,
-                        nn = NONE
-                    )
-                );
-            }
+    mod incremental_preview_header {
+        use crate::{
+            PagerState,
+            search::{SearchMode, SearchOpts, run_incremental_search},
+        };
+        use regex::Regex;
 
-            // NOTE: esc_pair means a single pair of ESC and NONE
-            #[test]
-            fn esc_pair_outside_match() {
-                let res = highlight_line_matches(
-                    &format!("{ESC}color{NONE} and test"),
-                    &Regex::new("test").unwrap(),
-                    true,
-                );
-                assert_eq!(
-                    res.0,
-                    format!("{}color{} and {}test{}", ESC, NONE, *INVERT, *NORMAL)
-                );
-            }
+        /// 20 lines "line00".."line19", 7 rows (6 writable), first line frozen
+        fn preview(query: &str, frozen_lines: usize, initial_upper_mark: usize) -> String {
+            let mut ps = PagerState::new().unwrap();
+            ps.rows = 7;
+            ps.frozen_lines = frozen_lines;
+            ps.search_state.search_mode = SearchMode::Forward;
+            ps.data_source = Box::new(crate::source::InMemorySource::from(
+                (0..20).fold(String::new(), |t, i| t + &format!("line{i:02}\n")),
+            ));
+            ps.reformat_display();
+            ps.set_mark(initial_upper_mark);
 
-            #[test]
-            fn esc_pair_end_in_match() {
-                let orig = format!("this {ESC}is a te{NONE}st");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this {ESC}is a {}te{NONE}st{}", *INVERT, *NORMAL)
-                );
-            }
+            let mut so = SearchOpts::from(&ps);
+            so.compiled_regex = Some(Regex::new(query).unwrap());
+            let mut out = Vec::new();
+            run_incremental_search(&mut out, &so, "", |_, _| true).unwrap();
+            String::from_utf8(out).unwrap()
+        }
 
-            #[test]
-            fn esc_pair_start_in_match() {
-                let orig = format!("this is a te{ESC}st again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is a {}te{ESC}st{} again{NONE}", *INVERT, *NORMAL)
-                );
-            }
+        fn rows(out: &str) -> Vec<&str> {
+            Regex::new(r"line\d\d")
+                .unwrap()
+                .find_iter(out)
+                .map(|m| m.as_str())
+                .collect()
+        }
 
-            #[test]
-            fn esc_pair_around_match() {
-                let orig = format!("this is {ESC}a test again{NONE}");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is {ESC}a {}test{} again{NONE}", *INVERT, *NORMAL)
-                );
-            }
+        #[test]
+        fn header_stays_while_previewing() {
+            // 1 header row + 5 content rows starting at the match
+            assert_eq!(
+                rows(&preview("line10", 1, 1)),
+                ["line00", "line10", "line11", "line12", "line13", "line14"]
+            );
+        }
 
-            #[test]
-            fn esc_pair_within_match() {
-                let orig = format!("this is a t{ESC}es{NONE}t again");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!("this is a {}t{ESC}es{NONE}t{} again", *INVERT, *NORMAL)
-                );
-            }
+        #[test]
+        fn no_header_unchanged() {
+            assert_eq!(
+                rows(&preview("line10", 0, 0)),
+                ["line10", "line11", "line12", "line13", "line14", "line15"]
+            );
+        }
 
-            #[test]
-            fn multi_escape_match() {
-                let orig = format!("this {ESC}is a te{NONE}st again {ESC}yeah{NONE} test");
-                let res = highlight_line_matches(&orig, &Regex::new("test").unwrap(), true);
-                assert_eq!(
-                    res.0,
-                    format!(
-                        "this {e}is a {i}te{nn}st{n} again {e}yeah{nn} {i}test{n}",
-                        e = ESC,
-                        i = *INVERT,
-                        n = *NORMAL,
-                        nn = NONE
-                    )
-                );
-            }
+        #[test]
+        fn match_inside_header_starts_below_it() {
+            assert_eq!(
+                rows(&preview("line00", 2, 2)),
+                ["line00", "line01", "line02", "line03", "line04", "line05"]
+            );
+        }
+
+        #[test]
+        fn header_stays_when_no_incremental_match() {
+            // A query without matches resets the screen to how it looked before searching
+            assert_eq!(
+                rows(&preview("zzz", 1, 5)),
+                ["line00", "line05", "line06", "line07", "line08", "line09"]
+            );
         }
     }
 }

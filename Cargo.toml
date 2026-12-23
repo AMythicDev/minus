@@ -1,6 +1,6 @@
 [package]
 name = "minus"
-version = "5.7.1"
+version = "5.9.0"
 authors = ["Arijit Dey <arijid79@gmail.com>"]
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -27,10 +27,10 @@ regex = { version = "^1", optional = true }
 crossbeam-channel = "^0.5"
 parking_lot = "0.12.1"
 arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
-rustyline = { version = "18.0.0", default-features = false, features = ["custom-bindings"] }
+rustyline = { version = "18.0.0", default-features = false, features = ["custom-bindings"], optional = true }
 
 [features]
-search = [ "regex" ]
+search = [ "regex", "dep:rustyline" ]
 static_output = []
 dynamic_output = []
 clipboard = ["arboard"]
@@ -41,6 +41,16 @@ tokio = { version = "^1.0", features = ["rt", "macros", "rt-multi-thread", "time
 [[example]]
 name = "dyn_tokio"
 path = "examples/dyn_tokio.rs"
+required-features = ["dynamic_output"]
+
+[[example]]
+name = "custom-source"
+path = "examples/custom-source.rs"
+required-features = ["dynamic_output"]
+
+[[example]]
+name = "file-source"
+path = "examples/file-source.rs"
 required-features = ["dynamic_output"]
 
 [[example]]

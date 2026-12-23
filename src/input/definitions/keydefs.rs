@@ -103,7 +103,7 @@ impl KeySeq {
                     }
                 }
                 Token::MultipleChar(c) => {
-                    let c = c.to_ascii_lowercase().clone();
+                    let c = c.to_ascii_lowercase();
                     SPECIAL_KEYS.get(c.as_str()).map_or_else(
                         || panic!("'{text}': Invalid key input sequence given"),
                         |key| {
@@ -153,15 +153,6 @@ fn test_parse_key_event() {
         parse_key_event("j"),
         KeyEvent {
             code: KeyCode::Char('j'),
-            modifiers: KeyModifiers::NONE,
-            kind: crossterm::event::KeyEventKind::Press,
-            state: KeyEventState::NONE,
-        }
-    );
-    assert_eq!(
-        parse_key_event("down"),
-        KeyEvent {
-            code: KeyCode::Down,
             modifiers: KeyModifiers::NONE,
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
@@ -316,6 +307,15 @@ fn test_parse_key_event() {
         KeyEvent {
             code: KeyCode::Char('h'),
             modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            kind: crossterm::event::KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    );
+    assert_eq!(
+        parse_key_event("m-h"),
+        KeyEvent {
+            code: KeyCode::Char('h'),
+            modifiers: KeyModifiers::ALT,
             kind: crossterm::event::KeyEventKind::Press,
             state: KeyEventState::NONE,
         }

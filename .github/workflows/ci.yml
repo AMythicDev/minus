@@ -75,6 +75,10 @@ jobs:
       run: cargo check --example=color-output --features=static_output
     - name: Large Lines
       run: cargo check --example=large_lines --features=static_output
+    - name: Custom source
+      run: cargo check --example=custom-source --features=dynamic_output
+    - name: File source
+      run: cargo check --example=file-source --features=dynamic_output
 
   doctests:
     name: doctests

@@ -1,119 +1,109 @@
-#![allow(dead_code)]
-
 use crossterm::{
     cursor::MoveTo,
     execute, queue,
     terminal::{Clear, ClearType},
 };
 
-use std::{cmp::Ordering, convert::TryInto, fmt::Display, io::Write};
+use std::{borrow::Cow, convert::TryInto, fmt::Display, io::Write};
 
 use super::term;
 use crate::{LineNumbers, PagerState, error::MinusError, minus_core};
 
-/// How should the incoming text be drawn on the screen
-#[derive(Debug, PartialEq, Eq)]
-pub enum AppendStyle {
-    /// Draw only the region that needs to change
-    PartialUpdate((usize, usize)),
-
-    /// Redraw the entire screen
-    FullRedraw,
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ScrollDir {
+    /// Content moves up, new rows appear at the bottom
+    Down,
+    /// Content moves down, new rows appear at the top
+    Up,
 }
 
-/// Handles drawing of screen based on movement
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScrollAction {
+    /// Nothing to draw
+    Unchanged,
+    /// Redraw the whole screen
+    Redraw,
+    /// Scroll the terminal by `by` rows in `dir` and draw only the `by` rows that came in
+    Scroll { dir: ScrollDir, by: usize },
+}
+
+/// How to show a view that moved by `moved` rows (negative is up) on a terminal that has
+/// `writable_rows` rows above the prompt, `frozen` of them a sticky header
+#[must_use]
+pub const fn scroll_action(writable_rows: usize, frozen: usize, moved: isize) -> ScrollAction {
+    let by = moved.unsigned_abs();
+    if by == 0 {
+        ScrollAction::Unchanged
+    // The terminal scroll region would include the header, and a jump of a screen or more
+    // leaves nothing to reuse
+    } else if frozen > 0 || by >= writable_rows {
+        ScrollAction::Redraw
+    } else if moved > 0 {
+        ScrollAction::Scroll {
+            dir: ScrollDir::Down,
+            by,
+        }
+    } else {
+        ScrollAction::Scroll {
+            dir: ScrollDir::Up,
+            by,
+        }
+    }
+}
+
+/// Handles drawing of the screen after the view scrolled by `moved` rows (negative is up)
 ///
 /// Refreshing the entire terminal can be costly, especially on high resolution displays and this cost can turns out to be
 /// very high if that redrawing is required on every movement of the pager, even for small changes.
-/// This function calculates what part of screen needs to be redrawed on scrolling up/down and based on that, it redraws
-/// only that part of the terminal.
-pub fn draw_for_change(
+/// For a small scroll this has the terminal scroll its own contents and draws only the rows that
+/// came into view.
+pub fn draw_scroll(
     out: &mut impl Write,
     ps: &mut PagerState,
-    new_upper_mark: &mut usize,
+    moved: isize,
 ) -> Result<(), MinusError> {
-    let line_count = ps.screen.formatted_lines_count();
+    let (dir, by) = match scroll_action(ps.writable_rows(), ps.frozen_rows(), moved) {
+        ScrollAction::Unchanged => return Ok(()),
+        ScrollAction::Redraw => return draw_full(out, ps),
+        ScrollAction::Scroll { dir, by } => (dir, by),
+    };
+    let view = ps.settle_view();
+    let content = ps.content_rows();
 
-    // Reduce one row for prompt/messages
-    //
-    // NOTE This should be the value of rows that should be used throughout this function.
-    // Don't use PagerState::rows, it might lead to wrong output
-    let writable_rows = ps.rows.saturating_sub(1);
+    // The rows that came in: the last `by` of the page when scrolling down, else the first
+    let from = match dir {
+        ScrollDir::Down => {
+            view.forward(
+                ps.data_source.as_ref(),
+                &ps.layout(),
+                content.saturating_sub(by),
+            )
+            .0
+        }
+        ScrollDir::Up => view,
+    };
+    let rows = ps.render_rows(from, by);
 
-    // Calculate the lower_bound for current and new upper marks
-    // by adding either the rows or line_count depending on the minimality
-    let lower_bound = ps.upper_mark.saturating_add(writable_rows.min(line_count));
-    let mut new_lower_bound = new_upper_mark.saturating_add(writable_rows.min(line_count));
-
-    // If the lower_bound is greater than the available line count, we set it to such a value
-    // so that the last page can be displayed entirely, i.e never scroll past the last line
-    if new_lower_bound > line_count {
-        *new_upper_mark = line_count.saturating_sub(writable_rows);
-        new_lower_bound = line_count;
-    }
-
-    let delta = new_upper_mark.abs_diff(ps.upper_mark);
-    // Sometimes the value of delta is too large that we can rather use the value of the writable rows to
-    // achieve the same effect with better performance. This means that we have draw to less lines to the terminal
-    //
-    // Think of it like this:-
-    // Let's say the current upper mark is at 100 and writable rows is 25. Now if there is a jump of 200th line,
-    // then instead of writing 100 lines, we can just jump to the 200 line and display the next 25 lines from there on.
-    //
-    // Hence here we can take the minimum of the delta or writable rows for displaying
-    //
-    // NOTE that the large delta case may not always be true in case of scrolling down. Actually this method produces
-    // wrong output if this is not the case hence we still rely on using lower bounds method. But for scrolling up, we
-    // need this value whatever the value of delta be.
-    let normalized_delta = delta.min(writable_rows);
-
-    let (start, end) = match (*new_upper_mark).cmp(&ps.upper_mark) {
-        Ordering::Greater => {
-            // Scroll down `normalized_delta` lines, and put the cursor one line above, where the old prompt would present.
+    match dir {
+        ScrollDir::Down => {
+            // Scroll down `by` lines, and put the cursor one line above, where the old prompt would present.
             // Clear it off and start displaying new dta.
-            queue!(
-                out,
-                crossterm::terminal::ScrollUp(normalized_delta.try_into().unwrap())
-            )?;
+            queue!(out, crossterm::terminal::ScrollUp(by.try_into().unwrap()))?;
             term::move_cursor(
                 out,
                 0,
-                ps.rows
-                    .saturating_sub(normalized_delta + 1)
-                    .try_into()
-                    .unwrap(),
+                ps.rows.saturating_sub(by + 1).try_into().unwrap(),
                 false,
             )?;
             queue!(out, Clear(ClearType::CurrentLine))?;
-
-            if delta < writable_rows {
-                (lower_bound, new_lower_bound)
-            } else {
-                (
-                    *new_upper_mark,
-                    new_upper_mark.saturating_add(normalized_delta),
-                )
-            }
         }
-        Ordering::Less => {
-            execute!(
-                out,
-                crossterm::terminal::ScrollDown(normalized_delta.try_into().unwrap())
-            )?;
+        ScrollDir::Up => {
+            execute!(out, crossterm::terminal::ScrollDown(by.try_into().unwrap()))?;
             term::move_cursor(out, 0, 0, false)?;
-
-            (
-                *new_upper_mark,
-                new_upper_mark.saturating_add(normalized_delta),
-            )
         }
-        Ordering::Equal => return Ok(()),
-    };
+    }
 
-    let lines = ps.render_rows_for_display(start, end);
-    write_raw_lines(out, &lines, Some("\r"))?;
-
-    ps.upper_mark = *new_upper_mark;
+    write_raw_lines(out, &rows, Some("\r"))?;
 
     if ps.show_prompt {
         super::display::write_prompt(out, &ps.displayed_prompt, ps.rows.try_into().unwrap())?;
@@ -130,13 +120,9 @@ pub fn write_prompt(out: &mut impl Write, text: &str, rows: u16) -> Result<(), M
     Ok(())
 }
 
-// The below functions are just a subset of functionality of the above draw_for_change function.
-// Although, separate they are tightly coupled together.
-
 /// Completely redraws the screen
 ///
-/// The function will first print out the lines from the current upper mark. This is handled inside the [`write_lines`]
-/// function.
+/// The function will first print out the sticky header, then the rows from the current view.
 ///
 /// Then it will check if there is any message to display.
 ///   - If there is one, it will display it at the prompt site
@@ -156,174 +142,33 @@ pub fn draw_full(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusE
     out.flush().map_err(MinusError::Draw)
 }
 
-pub fn draw_append_text<L: Display + AsRef<str>>(
-    out: &mut impl Write,
-    rows: usize,
-    prev_unterminated: usize,
-    prev_fmt_lines_count: usize,
-    fmt_text: &[L],
-) -> Result<(), MinusError> {
-    if prev_fmt_lines_count < rows {
-        // Move the cursor to the very next line after the last displayed line
-        term::move_cursor(
-            out,
-            0,
-            prev_fmt_lines_count
-                .saturating_sub(prev_unterminated)
-                .try_into()
-                .unwrap(),
-            false,
-        )?;
-        // available_rows -> Rows that are still unfilled
-        //      rows - number of lines displayed -1 (for prompt)
-        // For example if 20 rows are in total in a terminal
-        // and 10 rows are already occupied, then this will be equal to 9
-        let available_rows = rows.saturating_sub(
-            prev_fmt_lines_count
-                .saturating_sub(prev_unterminated)
-                .saturating_add(1),
-        );
-        // Minimum amount of text that an be appended
-        // If available_rows is less, than this will be available rows else it will be
-        // the length of the formatted text
-        //
-        // If number of rows in terminal is 23 with 20 rows filled and another 5 lines are given
-        // This woll be equal to 3 as available rows will be 3
-        // If in the above example only 2 lines need to be added, this will be equal to 2
-        let num_appendable = fmt_text.len().min(available_rows);
-        if num_appendable >= 1 {
-            crossterm::execute!(out, crossterm::terminal::Clear(ClearType::CurrentLine))?;
-        }
-        for line in &fmt_text[0..num_appendable] {
-            write!(out, "{line}\n\r")?;
-        }
-        out.flush()?;
-    }
-    Ok(())
-}
-
-/// Write the lines to the terminal
-///
-/// Note: Although this function can take any type that implements [`Write`] however it assumes that
-/// it behaves like a terminal i.e it must set rows and cols in [`PagerState`].
-/// If you want to write directly to a file without this preassumption, then use the [`write_lines`]
-/// function.
-///
-/// Draws (at most) `rows -1` lines, where the first line to display is
-/// [`PagerState::upper_mark`]. This function will always try to display as much lines as
-/// possible within `rows -1`.
-///
-/// It always skips one row at the bottom as a site for the prompt or any message that may be sent.
-///
-/// This function ensures that upper mark never exceeds a value such that adding upper mark and available rows exceeds
-/// the number of lines of text data. This rule is disobeyed in only one special case which is if number of lines of
-/// text is less than available rows. In this situation, upper mark is always 0.
-#[allow(clippy::too_many_arguments)]
-pub fn write_text_checked<L: Display + AsRef<str>>(
-    out: &mut impl Write,
-    lines: &[L],
-    mut upper_mark: usize,
-    rows: usize,
-    cols: usize,
-    line_wrapping: bool,
-    left_mark: usize,
-    line_numbers: LineNumbers,
-    total_line_count: usize,
-) -> Result<(), MinusError> {
-    let line_count = lines.len();
-
-    // Reduce one row for prompt/messages
-    let writable_rows = rows.saturating_sub(1);
-
-    // Calculate the lower_mark by adding either the rows or line_count depending
-    // on the minimality
-    let mut lower_mark = upper_mark.saturating_add(writable_rows.min(line_count));
-
-    // If the lower_bound is greater than the available line count, we set it to such a value
-    // so that the last page can be displayed entirely, i.e never scroll past the last line
-    if lower_mark > line_count {
-        upper_mark = line_count.saturating_sub(writable_rows);
-        lower_mark = upper_mark.saturating_add(writable_rows.min(line_count));
-    }
-
-    let display_lines = &lines[upper_mark..lower_mark];
-
-    term::move_cursor(out, 0, 0, false)?;
-    term::clear_entire_screen(out, false)?;
-
-    write_lines(
-        out,
-        display_lines,
-        cols,
-        line_wrapping,
-        left_mark,
-        line_numbers.is_on(),
-        total_line_count,
-    )
-}
-
 pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
-    let line_count = ps.screen.formatted_lines_count();
-
-    // Reduce one row for prompt/messages
-    let writable_rows = ps.rows.saturating_sub(1);
-
-    // Calculate the lower_mark by adding either the rows or line_count depending
-    // on the minimality
-    let lower_mark = ps.upper_mark.saturating_add(writable_rows.min(line_count));
-    if lower_mark > line_count {
-        ps.upper_mark = line_count.saturating_sub(writable_rows);
-    }
-
-    let display_lines = ps.render_rows_for_display(ps.upper_mark, lower_mark);
-    write_raw_lines(out, &display_lines, Some("\r"))
+    ps.settle_view();
+    let (header, content) = ps.render_screen();
+    write_raw_lines(out, &header, Some("\r"))?;
+    write_raw_lines(out, &content, Some("\r"))
 }
 
-pub fn write_lines<L: Display + AsRef<str>>(
-    out: &mut impl Write,
-    lines: &[L],
+/// Cut `row` down to the columns that show with the text scrolled `left_mark` columns to the
+/// left, keeping the line number gutter in front
+#[must_use]
+pub fn crop_for_horizontal_scroll(
+    row: &str,
     cols: usize,
-    line_wrapping: bool,
     left_mark: usize,
     line_numbers: bool,
     line_count: usize,
-) -> crate::Result {
-    if line_wrapping {
-        write_raw_lines(out, lines, Some("\r"))
+) -> Cow<'_, str> {
+    let (first_end, second_start, second_end) =
+        get_horizontal_scroll_bounds(row, cols, left_mark, line_numbers, line_count);
+
+    if left_mark >= row.len() {
+        Cow::Borrowed("")
+    } else if line_numbers {
+        format!("{}{}", &row[..first_end], &row[second_start..second_end]).into()
     } else {
-        write_lines_in_horizontal_scroll(out, lines, cols, left_mark, line_numbers, line_count)
+        row[second_start..second_end].into()
     }
-}
-
-pub fn write_lines_in_horizontal_scroll<L: Display + AsRef<str>>(
-    out: &mut impl Write,
-    lines: &[L],
-    cols: usize,
-    start: usize,
-    line_numbers: bool,
-    line_count: usize,
-) -> crate::Result {
-    for line in lines {
-        let line_str = line.as_ref();
-        let (first_end, second_start, second_end) =
-            get_horizontal_scroll_bounds(line_str, cols, start, line_numbers, line_count);
-
-        if start < line.as_ref().len() {
-            if line_numbers {
-                writeln!(
-                    out,
-                    "\r{}{}",
-                    &line_str[0..first_end],
-                    &line_str[second_start..second_end]
-                )?;
-            } else {
-                writeln!(out, "\r{}", &line_str[second_start..second_end])?;
-            }
-        } else {
-            writeln!(out, "\r")?;
-        }
-    }
-    Ok(())
 }
 
 #[must_use]
@@ -337,7 +182,7 @@ pub fn get_horizontal_scroll_bounds(
     // Length of the bold+reset sequence that wraps the line numbers
     let line_number_ascii_seq_len = if line_numbers { 8 } else { 0 };
     let line_number_padding = if line_numbers {
-        minus_core::utils::digits(line_count) + LineNumbers::EXTRA_PADDING + 2
+        LineNumbers::gutter_width(minus_core::utils::digits(line_count))
     } else {
         0
     };
@@ -371,7 +216,12 @@ pub fn get_horizontal_scroll_bounds(
         while i < second_end && !line.is_char_boundary(i) {
             i += 1;
         }
-        (first_end, i, second_end)
+        // The end must not cut a character either
+        let mut end = second_end;
+        while end > i && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        (first_end, i, end)
     } else {
         // make sure "shifted_start" not overflow
         let resolved_start = shifted_start.min(line.len());
@@ -383,7 +233,11 @@ pub fn get_horizontal_scroll_bounds(
         while i < resolved_end && !line.is_char_boundary(i) {
             i += 1;
         }
-        (0, i, resolved_end)
+        let mut end = resolved_end;
+        while end > i && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        (0, i, end)
     }
 }
 

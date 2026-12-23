@@ -1,7 +1,8 @@
-// This is an example of a pager that uses minus and reads data from a file and pages
-// it. It is similar to less, but in Rust. Hence the name `less-rs`
-// This example uses OS threads,
-
+// This is an example of a pager that pages a file. It is similar to less, but in
+// Rust. Hence the name `less-rs`. This example reads the file into an in-memory
+// source; see the `file-source` example for paging a file without holding it in
+// memory.
+//
 // This example uses a lot of `.expect()` and does not properly handle them. If
 // someone is interested to add proper error handling, you are free to file pull
 //requests. Libraries like anyhow and thiserror are generally preferred and minus
@@ -12,21 +13,16 @@ use std::fs::File;
 use std::io::{BufReader, Read};
 use std::thread;
 
-fn read_file(name: String, pager: minus::Pager) -> Result<(), Box<dyn std::error::Error>> {
+fn read_file(
+    name: String,
+    source: minus::source::InMemorySource,
+) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(name)?;
-    let changes = || {
-        let mut buff = String::new();
-        let mut buf_reader = BufReader::new(file);
-        buf_reader.read_to_string(&mut buff)?;
-        pager.push_str(&buff)?;
-        Result::<(), Box<dyn std::error::Error>>::Ok(())
-    };
-
-    let pager = pager.clone();
-    let res1 = thread::spawn(|| minus::dynamic_paging(pager));
-    let res2 = changes();
-    res1.join().unwrap()?;
-    res2?;
+    let mut buff = String::new();
+    let mut buf_reader = BufReader::new(file);
+    buf_reader.read_to_string(&mut buff)?;
+    // Feed the source; minus polls it and updates the display
+    source.append(&buff);
     Ok(())
 }
 
@@ -44,7 +40,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Get the filename
     let filename = arguments[1].clone();
     // Initialize the configuration
+    let source = minus::source::InMemorySource::new();
     let output = minus::Pager::new();
     output.set_prompt(&filename)?;
-    read_file(filename, output)
+    output.set_data_source(source.clone())?;
+    // Run the pager in a separate thread and feed the source afterwards
+    let res1 = thread::spawn(move || minus::dynamic_paging(output));
+    read_file(filename, source)?;
+    res1.join().unwrap()?;
+    Ok(())
 }

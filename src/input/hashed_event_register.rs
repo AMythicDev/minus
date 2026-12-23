@@ -10,8 +10,16 @@ use crate::PagerState;
 use crossterm::event::{Event, MouseEvent};
 use std::{collections::HashMap, collections::hash_map::RandomState, hash::Hash, sync::Arc};
 
+use std::borrow::Cow;
+
 /// A convenient type for the return type of [`HashedEventRegister::get`]
 type EventReturnType = Arc<dyn Fn(Event, &PagerState) -> InputEvent + Send + Sync>;
+
+#[derive(Clone)]
+struct EventCallback {
+    cb: EventReturnType,
+    desc: Cow<'static, str>,
+}
 
 // //////////////////////////////
 // EVENTWRAPPER TYPE
@@ -87,7 +95,7 @@ impl Hash for EventWrapper {
 /// Each item is a key value pair, where the key is a event and it's value is a callback. When a
 /// event occurs, it is matched inside and when the related match is found, it's related callback
 /// is called.
-pub struct HashedEventRegister(HashMap<EventWrapper, EventReturnType, RandomState>);
+pub struct HashedEventRegister(HashMap<EventWrapper, EventCallback, RandomState>);
 
 impl Default for HashedEventRegister {
     /// Create a new [`HashedEventRegister`] with the default hasher and insert the default bindings
@@ -107,6 +115,16 @@ impl HashedEventRegister {
         Self(HashMap::new())
     }
 
+    /// Format dynamic help table from all registered key bindings that have non-empty descriptions.
+    #[must_use]
+    pub fn format_help(&self) -> String {
+        let entries = self.0.iter().filter_map(|(k, v)| match k {
+            EventWrapper::ExactMatchEvent(Event::Key(ke)) => Some((ke, v.desc.as_ref())),
+            _ => None,
+        });
+        crate::help::format_help_table_from_entries(entries)
+    }
+
     /// Adds a callback to handle all events that failed to match
     ///
     /// Sometimes there are bunch of keys having equal importance that should have the same
@@ -120,13 +138,20 @@ impl HashedEventRegister {
         &mut self,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        self.0.insert(EventWrapper::WildEvent, Arc::new(cb));
+        self.0.insert(
+            EventWrapper::WildEvent,
+            EventCallback {
+                cb: Arc::new(cb),
+                desc: Cow::Borrowed(""),
+            },
+        );
     }
 
     fn get(&self, k: &Event) -> Option<&EventReturnType> {
         self.0
             .get(&k.into())
-            .map_or_else(|| self.0.get(&EventWrapper::WildEvent), |k| Some(k))
+            .map_or_else(|| self.0.get(&EventWrapper::WildEvent), Some)
+            .map(|entry| &entry.cb)
     }
 
     /// Adds a callback for handling resize events
@@ -134,11 +159,15 @@ impl HashedEventRegister {
         &mut self,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
         // The 0, 0 are present just to ensure everything compiles and they can be anything.
         // These values are never hashed or stored into the HashedEventRegister
-        self.0
-            .insert(EventWrapper::ExactMatchEvent(Event::Resize(0, 0)), v);
+        self.0.insert(
+            EventWrapper::ExactMatchEvent(Event::Resize(0, 0)),
+            EventCallback {
+                cb: Arc::new(cb),
+                desc: Cow::Borrowed(""),
+            },
+        );
     }
 
     /// Removes the currently active resize event callback
@@ -156,14 +185,24 @@ impl HashedEventRegister {
         self.get(&ev).map(|c| c(ev, ps))
     }
 
+    /// Add all already parsed events of `keys` (key or mouse) with the help text `desc` and
+    /// the callback `cb`
     pub fn map_km_parsed(
         &mut self,
-        desc: Vec<EventWrapper>,
+        keys: Vec<EventWrapper>,
+        desc: impl Into<Cow<'static, str>>,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
-        for k in desc {
-            self.0.insert(k, v.clone());
+        let cb: EventReturnType = Arc::new(cb);
+        let desc = desc.into();
+        for k in keys {
+            self.0.insert(
+                k,
+                EventCallback {
+                    cb: cb.clone(),
+                    desc: desc.clone(),
+                },
+            );
         }
     }
 
@@ -178,19 +217,19 @@ impl HashedEventRegister {
 // KEYBOARD SPECIFIC FUNCTIONS
 // ###############################
 impl HashedEventRegister {
-    /// Add all elemnts of `desc` as key bindings that minus should respond to with the callback `cb`
+    /// Add all elements of `keys` as key bindings that minus should respond to with the callback
+    /// `cb`. `desc` is the help text shown for them; an empty `desc` hides them from the help.
     pub fn map_keys(
         &mut self,
-        desc: &[&str],
+        keys: &[&str],
+        desc: impl Into<Cow<'static, str>>,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
-        for k in desc {
-            self.0.insert(
-                Event::Key(super::definitions::keydefs::parse_key_event(k)).into(),
-                v.clone(),
-            );
-        }
+        let evs = keys
+            .iter()
+            .map(|k| Event::Key(super::definitions::keydefs::parse_key_event(k)).into())
+            .collect();
+        self.map_km_parsed(evs, desc, cb);
     }
 
     /// Clear all keyboard bindings
@@ -208,19 +247,18 @@ impl HashedEventRegister {
 // MOUSE SPECIFIC FUNCTIONS
 // ###############################
 impl HashedEventRegister {
-    /// Add all elemnts of `desc` as mouse bindings that minus should respond to with the callback `cb`
+    /// Add all elements of `mouse` as mouse bindings that minus should respond to with the
+    /// callback `cb`.
     pub fn map_mouse(
         &mut self,
-        desc: &[&str],
+        mouse: &[&str],
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
-        let v = Arc::new(cb);
-        for k in desc {
-            self.0.insert(
-                Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into(),
-                v.clone(),
-            );
-        }
+        let evs = mouse
+            .iter()
+            .map(|k| Event::Mouse(super::definitions::mousedefs::parse_mouse_event(k)).into())
+            .collect();
+        self.map_km_parsed(evs, "", cb);
     }
 
     /// Clear all mouse bindings

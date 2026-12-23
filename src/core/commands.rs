@@ -3,28 +3,25 @@
 //! This module only declares the [Command] type. To know how they are handled internally see
 //! the [`ev_handler`](super::ev_handler).
 
+use std::borrow::Cow;
 use std::fmt::Debug;
 
 use crate::{
-    ExitStrategy, LineNumbers,
+    ExitStrategy, LineNumbers, OutputSink,
     hooks::{Hook, HookCallback},
     input::{self, InputEvent, hashed_event_register::EventWrapper},
-    minus_core::utils::display::AppendStyle,
+    source::DataSource,
 };
 
 #[cfg(feature = "search")]
 use crate::search::SearchOpts;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
 pub enum IoCommand {
     RedrawPrompt,
     RedrawDisplay,
-    /// Append text to the screen
-    ///
-    /// First item corresponds to the value of unterminated lines before the text is formatted while
-    /// the second value corresponds to the total number of rows before formatting.
-    DrawAppendedText(usize, usize, AppendStyle),
-    SetUpperMark(usize),
+    /// The view scrolled by this many rows (negative is up): draw the change
+    ScrollDraw(isize),
     #[cfg(feature = "search")]
     FetchSearchQuery,
 }
@@ -50,8 +47,7 @@ pub enum Command {
     UserInput(InputEvent),
 
     // Data related
-    AppendData(String),
-    SetData(String),
+    SetDataSource(Box<dyn DataSource>),
 
     // Prompt related
     SendMessage(String),
@@ -61,7 +57,9 @@ pub enum Command {
     // Screen output configurations
     LineWrapping(bool),
     SetLineNumbers(LineNumbers),
+    SetFrozenLines(usize),
     FollowOutput(bool),
+    SetOutputSink(Box<dyn OutputSink>),
 
     // Configuration options
     SetExitStrategy(ExitStrategy),
@@ -74,7 +72,7 @@ pub enum Command {
     SetIncrementalSearchCondition(IncrementalSearchCondition),
 
     // Input
-    AddInputBinding(InputType, input::InputEventBoxed),
+    AddInputBinding(InputType, Cow<'static, str>, input::InputEventBoxed),
     RemoveInputBinding(InputType),
 
     Io(IoCommand),
@@ -83,24 +81,25 @@ pub enum Command {
 impl PartialEq for Command {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::SetData(d1), Self::SetData(d2))
-            | (Self::AppendData(d1), Self::AppendData(d2))
-            | (Self::SetPrompt(d1), Self::SetPrompt(d2))
+            (Self::SetPrompt(d1), Self::SetPrompt(d2))
             | (Self::SendMessage(d1), Self::SendMessage(d2)) => d1 == d2,
             (Self::LineWrapping(d1), Self::LineWrapping(d2)) => d1 == d2,
             (Self::SetLineNumbers(d1), Self::SetLineNumbers(d2)) => d1 == d2,
+            (Self::SetFrozenLines(d1), Self::SetFrozenLines(d2)) => d1 == d2,
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
             (Self::SetExitStrategy(d1), Self::SetExitStrategy(d2)) => d1 == d2,
             #[cfg(feature = "static_output")]
             (Self::SetRunNoOverflow(d1), Self::SetRunNoOverflow(d2)) => d1 == d2,
             (Self::AddExitCallback(_), Self::AddExitCallback(_))
-            | (Self::AddHook(..), Self::AddHook(..)) => true,
+            | (Self::AddHook(..), Self::AddHook(..))
+            | (Self::SetOutputSink(_), Self::SetOutputSink(_))
+            | (Self::SetDataSource(_), Self::SetDataSource(_)) => true,
             (Self::RemoveHook(h1, id1), Self::RemoveHook(h2, id2)) => h1 == h2 && id1 == id2,
             #[cfg(feature = "search")]
             (Self::SetIncrementalSearchCondition(_), Self::SetIncrementalSearchCondition(_)) => {
                 true
             }
-            (Self::AddInputBinding(et_a, _), Self::AddInputBinding(et_b, _)) => et_a == et_b,
+            (Self::AddInputBinding(et_a, ..), Self::AddInputBinding(et_b, ..)) => et_a == et_b,
             (Self::RemoveInputBinding(et_a), Self::RemoveInputBinding(et_b)) => et_a == et_b,
             (Self::Io(a), Self::Io(b)) => a == b,
             _ => false,
@@ -111,11 +110,11 @@ impl PartialEq for Command {
 impl Debug for Command {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SetData(text) => write!(f, "SetData({text:?})"),
-            Self::AppendData(text) => write!(f, "AppendData({text:?})"),
+            Self::SetDataSource(_) => write!(f, "SetDataSource"),
             Self::SetPrompt(text) => write!(f, "SetPrompt({text:?})"),
             Self::SendMessage(text) => write!(f, "SendMessage({text:?})"),
             Self::SetLineNumbers(ln) => write!(f, "SetLineNumbers({ln:?})"),
+            Self::SetFrozenLines(n) => write!(f, "SetFrozenLines({n})"),
             Self::LineWrapping(lw) => write!(f, "LineWrapping({lw:?})"),
             Self::SetExitStrategy(es) => write!(f, "SetExitStrategy({es:?})"),
             Self::ShowPrompt(show) => write!(f, "ShowPrompt({show:?})"),
@@ -127,9 +126,10 @@ impl Debug for Command {
             #[cfg(feature = "static_output")]
             Self::SetRunNoOverflow(val) => write!(f, "SetRunNoOverflow({val:?})"),
             Self::UserInput(input) => write!(f, "UserInput({input:?})"),
-            Self::AddInputBinding(et, _) => write!(f, "AddInputBinding({et:?})"),
+            Self::AddInputBinding(et, d, _) => write!(f, "AddInputBinding({et:?}, {d:?})"),
             Self::RemoveInputBinding(et) => write!(f, "RemoveInputBinding({et:?})"),
             Self::FollowOutput(follow_output) => write!(f, "FollowOutput({follow_output:?})"),
+            Self::SetOutputSink(_) => write!(f, "SetOutputSink"),
             Self::Io(c) => write!(f, "Io({c:?})"),
         }
     }

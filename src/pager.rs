@@ -1,16 +1,17 @@
 //! Proivdes the [Pager] type
 
 use crate::{
-    ExitStrategy, LineNumbers,
+    ExitStrategy, LineNumbers, OutputSink,
     error::MinusError,
     hooks::{Hook, HookCallback},
     input::{InputEvent, definitions, hashed_event_register::EventWrapper},
     minus_core::commands::{Command, InputType},
+    source::DataSource,
     state::PagerState,
 };
 use crossbeam_channel::{Receiver, Sender};
 use crossterm::event::Event;
-use std::fmt;
+use std::borrow::Cow;
 
 #[cfg(feature = "search")]
 use crate::minus_core::commands::IncrementalSearchCondition;
@@ -28,20 +29,20 @@ use crate::minus_core::commands::IncrementalSearchCondition;
 ///
 /// before or while the pager is running.
 ///
-/// [`Pager`] also implements the [`std::fmt::Write`] trait which means you can directly call [`write!`] and
-/// [`writeln!`] macros on it. For example, you can easily do this
+/// [`Pager`] never holds the text itself — the text lives in a [`DataSource`]
+/// which the application owns and feeds by its own means. Hand the source over with
+/// [`Pager::set_data_source`] and minus reads lines from it on demand. For example, you can
+/// feed a source while the pager runs:
 ///
 /// ```
-/// use minus::Pager;
-/// use std::fmt::Write;
+/// use minus::{Pager, source::InMemorySource};
 ///
-/// const WHO: &str = "World";
+/// let source = InMemorySource::new();
 /// let mut pager = Pager::new();
 ///
-/// // This appends `Hello World` to the end of minus's buffer
-/// writeln!(pager, "Hello {WHO}").unwrap();
-/// // which is also equivalent to writing this
-/// pager.push_str(format!("Hello {WHO}\n")).unwrap();
+/// // minus reads lines from this source; the app feeds it through its own means
+/// pager.set_data_source(source.clone()).unwrap();
+/// source.append("Hello World\n");
 #[derive(Clone)]
 pub struct Pager {
     pub(crate) tx: Sender<Command>,
@@ -61,32 +62,14 @@ impl Pager {
         Self { tx, rx }
     }
 
-    /// Set the output text to this `t`
+    /// Set the [`DataSource`] the pager reads text from
     ///
-    /// Note that unlike [`Pager::push_str`], this replaces the original text.
-    /// If you want to append text, use the [`Pager::push_str`] function or the
-    /// [`write!`]/[`writeln!`] macros
-    ///
-    /// # Errors
-    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
-    /// could not be sent to the receiver
-    ///
-    /// # Example
-    /// ```
-    /// let pager = minus::Pager::new();
-    /// pager.set_text("This is a line").expect("Failed to send data to the pager");
-    /// ```
-    pub fn set_text(&self, s: impl Into<String>) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::SetData(s.into()))?)
-    }
-
-    /// Appends text to the pager output.
-    ///
-    /// You can also use [`write!`]/[`writeln!`] macros to append data to the pager.
-    /// The implementation basically calls this function internally. One difference
-    /// between using the macros and this function is that this does not require `Pager`
-    /// to be declared mutable while in order to use the macros, you need to declare
-    /// the `Pager` as mutable.
+    /// The source becomes the single storage of the text: minus reads lines from it on demand
+    /// and never writes text into it. Sources that grow over time (dynamic feeds) are fed by
+    /// the application itself through its own means; minus notices new data while the pager
+    /// runs. An [`InMemorySource`](crate::source::InMemorySource) is a shared handle: give the
+    /// pager a clone and keep the original to feed it. A source of your own that is shared across
+    /// threads can be wrapped in an `Arc<Mutex<_>>`, which implements [`DataSource`] too.
     ///
     /// # Errors
     /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
@@ -94,15 +77,13 @@ impl Pager {
     ///
     /// # Example
     /// ```
-    /// use std::fmt::Write;
+    /// use minus::{Pager, source::InMemorySource};
     ///
-    /// let mut pager = minus::Pager::new();
-    /// pager.push_str("This is some text").expect("Failed to send data to the pager");
-    /// // This is same as above
-    /// write!(pager, "This is some text").expect("Failed to send data to the pager");
+    /// let pager = Pager::new();
+    /// pager.set_data_source(InMemorySource::from("Hello\nWorld\n")).expect("Failed to send data to the pager");
     /// ```
-    pub fn push_str(&self, s: impl Into<String>) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::AppendData(s.into()))?)
+    pub fn set_data_source<S: DataSource>(&self, source: S) -> Result<(), MinusError> {
+        Ok(self.tx.send(Command::SetDataSource(Box::new(source)))?)
     }
 
     /// Set line number configuration for the pager
@@ -122,6 +103,38 @@ impl Pager {
     /// ```
     pub fn set_line_numbers(&self, l: LineNumbers) -> Result<(), MinusError> {
         Ok(self.tx.send(Command::SetLineNumbers(l))?)
+    }
+
+    /// Set the number of logical lines at the top of the output that stay fixed
+    /// while the remaining content scrolls beneath them.
+    ///
+    /// This is useful for keeping a header row (or rows) visible while scrolling
+    /// through long output, similar to a sticky table header.
+    ///
+    /// Each logical line is frozen as a whole, so a wrapped line keeps all of its
+    /// display rows in the header. The effective header is capped at the terminal
+    /// height minus the prompt row; requesting more lines than fit, or more lines
+    /// than the output contains, freezes as many lines as fit.
+    ///
+    /// Note that when `n > 0` scrolling falls back to a full redraw instead of
+    /// the incremental partial-scroll optimization, because the frozen region
+    /// makes the incremental path incorrect.
+    ///
+    /// Pass `0` to disable the sticky header (the default).
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.set_frozen_lines(1).expect("Failed to communicate with the pager");
+    /// ```
+    pub fn set_frozen_lines(&self, n: usize) -> Result<(), MinusError> {
+        Ok(self.tx.send(Command::SetFrozenLines(n))?)
     }
 
     /// Set the text displayed at the bottom prompt
@@ -265,9 +278,14 @@ impl Pager {
     /// use minus::input::InputEvent;
     ///
     /// let pager = Pager::new();
-    /// pager.map_keys(vec!["c-c", "q"], |_, _| InputEvent::Exit).unwrap();
+    /// pager.map_keys(vec!["c-c", "q"], "quit", |_, _| InputEvent::Exit).unwrap();
     /// ```
-    pub fn map_keys<C, I, S>(&self, desc: I, cb: C) -> Result<(), MinusError>
+    pub fn map_keys<C, I, S>(
+        &self,
+        desc: I,
+        help: impl Into<Cow<'static, str>>,
+        cb: C,
+    ) -> Result<(), MinusError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -279,6 +297,7 @@ impl Pager {
             .collect::<Vec<EventWrapper>>();
         Ok(self.tx.send(Command::AddInputBinding(
             InputType::KeyMouse(desc_strs),
+            help.into(),
             Box::new(cb),
         ))?)
     }
@@ -301,8 +320,8 @@ impl Pager {
     /// use minus::input::InputEvent;
     ///
     /// let pager = Pager::new();
-    /// pager.map_mouses(vec!["scroll:up"], |_, ps| {
-    ///     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))
+    /// pager.map_mouses(vec!["scroll:up"], |_, _| {
+    ///     InputEvent::Scroll(-5)
     /// }).unwrap();
     /// ```
     pub fn map_mouses<C, I, S>(&self, desc: I, cb: C) -> Result<(), MinusError>
@@ -317,6 +336,7 @@ impl Pager {
             .collect::<Vec<EventWrapper>>();
         Ok(self.tx.send(Command::AddInputBinding(
             InputType::KeyMouse(desc_strs),
+            Cow::Borrowed(""),
             Box::new(cb),
         ))?)
     }
@@ -345,7 +365,11 @@ impl Pager {
     {
         Ok(self
             .tx
-            .send(Command::AddInputBinding(InputType::Resize, Box::new(cb)))?)
+            .send(Command::AddInputBinding(
+                InputType::Resize,
+                Cow::Borrowed(""),
+                Box::new(cb),
+            ))?)
     }
 
     /// Map all events that fail to match any other binding to a callback
@@ -368,7 +392,11 @@ impl Pager {
     {
         Ok(self
             .tx
-            .send(Command::AddInputBinding(InputType::Wild, Box::new(cb)))?)
+            .send(Command::AddInputBinding(
+                InputType::Wild,
+                Cow::Borrowed(""),
+                Box::new(cb),
+            ))?)
     }
 
     /// Clear key bindings
@@ -624,17 +652,33 @@ impl Pager {
         self.tx.send(Command::FollowOutput(follow_output))?;
         Ok(())
     }
+
+    /// Set the output sink for the pager.
+    ///
+    /// By default, minus writes all output to [`std::io::stdout`]. This function allows you
+    /// to redirect the pager to another output destination, such as [`std::io::stderr`] or `/dev/tty`
+    /// (via [`std::fs::File`]).
+    ///
+    /// # Errors
+    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
+    /// could not be sent to the receiver.
+    ///
+    /// # Example
+    /// ```
+    /// use minus::Pager;
+    ///
+    /// let pager = Pager::new();
+    /// pager.set_output_sink(std::io::stderr()).unwrap();
+    /// ```
+    pub fn set_output_sink<S: OutputSink>(&self, sink: S) -> crate::Result {
+        self.tx.send(Command::SetOutputSink(Box::new(sink)))?;
+        Ok(())
+    }
 }
 
 impl Default for Pager {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl fmt::Write for Pager {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.push_str(s).map_err(|_| fmt::Error)
     }
 }
 
