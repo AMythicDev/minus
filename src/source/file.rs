@@ -1,14 +1,18 @@
 //! A [`DataSource`] that pages a file without loading it into memory.
 //!
 //! [`FileSource::open`] returns immediately. A background thread streams the file once to
-//! build an index of line start offsets (8 bytes per line) and then keeps following the file
-//! like `tail -f`: bytes appended later become new lines, or extend the unterminated last
-//! line. [`DataSource::line`] seeks to a line and reads only its bytes.
+//! build a sparse index (the offset of every 128th line, so about 8 bytes per 128 lines) and
+//! then keeps following the file like `tail -f`: bytes appended later become new lines, or
+//! extend the unterminated last line. [`DataSource::line`] seeks to the nearest indexed line
+//! before the one asked for, skips forward over the lines in between and reads only the bytes
+//! of the line.
 //!
 //! Lines are decoded lossily: invalid UTF-8 shows up as `U+FFFD`.
 //!
 //! # Limits
 //! * A single line is read whole, so a very long line costs memory (like `less`).
+//! * Finding a line reads up to 128 lines before it, so random access costs more than with a
+//!   full index.
 //! * A truncated file is re-indexed from the start, but a file that is *replaced* (log
 //!   rotation) or rewritten in place to the same or larger size is not detected.
 //! * Read errors surface as empty lines.
@@ -37,16 +41,23 @@ const CHUNK: usize = 64 * 1024;
 /// reads in large pieces.
 const FIRST_READ: usize = 16 * 1024;
 const MAX_READ: usize = 1024 * 1024;
+/// The index keeps the byte offset of every this many lines. Finding a line reads up to this
+/// many lines, so a smaller value is faster to look up and a larger one uses less memory (8
+/// bytes per `EVERY` lines).
+const EVERY: usize = 128;
 /// How long the follow loop sleeps once it has caught up with the file
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Line index of the part of the file that has been read so far
-#[derive(Debug, Default)]
+/// Sparse line index of the part of the file that has been read so far
+#[derive(Debug)]
 struct Index {
-    /// Byte offset of the start of each line. Like [`InMemorySource`](super::InMemorySource),
-    /// a line only exists once it has at least one byte, so a trailing `\n` does not start a
-    /// new line until more data follows it.
+    /// Byte offset of the start of every `every`-th line (lines 0, `every`, ...)
     starts: Vec<u64>,
+    /// Number of lines. Like [`InMemorySource`](super::InMemorySource), a line only exists
+    /// once it has at least one byte, so a trailing `\n` does not start a new line until more
+    /// data follows it.
+    count: usize,
+    every: usize,
     /// Number of bytes indexed so far, i.e the file offset the next step reads from
     len: u64,
     /// Whether the last indexed byte is `\n` (true for an empty file)
@@ -54,31 +65,40 @@ struct Index {
 }
 
 impl Index {
-    fn new() -> Self {
+    const fn new(every: usize) -> Self {
         Self {
+            starts: Vec::new(),
+            count: 0,
+            every,
+            len: 0,
             terminated: true,
-            ..Self::default()
         }
     }
 
-    /// Line starts in `chunk`, which follows the indexed bytes, and whether it ends in `\n`
+    /// Checkpoints in `chunk`, which follows the indexed bytes, the number of lines that start
+    /// in it, and whether it ends in `\n`
     ///
     /// Takes no lock-held state beyond `&self`, so the indexer can scan outside the write lock
     /// and readers only wait for the short [`append`](Self::append).
-    fn scan(&self, chunk: &[u8]) -> (Vec<u64>, bool) {
+    fn scan(&self, chunk: &[u8]) -> (Vec<u64>, usize, bool) {
         let mut starts = Vec::new();
+        let mut lines = 0;
         let mut at_line_start = self.terminated;
         for (i, &byte) in chunk.iter().enumerate() {
             if at_line_start {
-                starts.push(self.len + i as u64);
+                if (self.count + lines).is_multiple_of(self.every) {
+                    starts.push(self.len + i as u64);
+                }
+                lines += 1;
             }
             at_line_start = byte == b'\n';
         }
-        (starts, at_line_start)
+        (starts, lines, at_line_start)
     }
 
-    fn append(&mut self, starts: &[u64], chunk_len: usize, terminated: bool) {
+    fn append(&mut self, starts: &[u64], lines: usize, chunk_len: usize, terminated: bool) {
         self.starts.extend_from_slice(starts);
+        self.count += lines;
         self.len += chunk_len as u64;
         self.terminated = terminated;
     }
@@ -105,7 +125,8 @@ impl Shared {
         let mut indexed = self.index.read().len;
         let truncated = file_len < indexed;
         if truncated {
-            *self.index.write() = Index::new();
+            let every = self.index.read().every;
+            *self.index.write() = Index::new(every);
             indexed = 0;
         }
         let mut progressed = truncated;
@@ -126,12 +147,65 @@ impl Shared {
             }
             // Scan outside the write lock: only this thread writes, and in an unoptimized
             // build a long scan would otherwise keep readers waiting nearly all the time
-            let (starts, terminated) = self.index.read().scan(&buf[..read]);
-            self.index.write().append(&starts, read, terminated);
+            let (starts, lines, terminated) = self.index.read().scan(&buf[..read]);
+            self.index.write().append(&starts, lines, read, terminated);
             read_total += read as u64;
             progressed = true;
         }
         Ok(progressed)
+    }
+
+    /// Where to start looking for line `idx`: the offset of the checkpoint at or before it, how
+    /// many lines to skip from there, and the indexed length. `None` if the line doesn't exist.
+    fn checkpoint(&self, idx: usize) -> Option<(u64, usize, u64)> {
+        let index = self.index.read();
+        if idx >= index.count {
+            return None;
+        }
+        let at = *index.starts.get(idx / index.every)?;
+        Some((at, idx % index.every, index.len))
+    }
+
+    /// Read up to `buf.len()` bytes at `pos`, but never past `len`
+    fn read_at(&self, pos: u64, len: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let want = usize::try_from(len.saturating_sub(pos)).map_or(buf.len(), |n| n.min(buf.len()));
+        let mut file = self.file.lock();
+        file.seek(SeekFrom::Start(pos))?;
+        file.read(&mut buf[..want])
+    }
+
+    /// Offset of the line that comes `skip` lines after the line starting at `pos`. Reads in
+    /// bounded chunks since lines can be long. `None` if the file ran out (it shrank).
+    fn skip_lines(&self, mut pos: u64, mut skip: usize, len: u64) -> Option<u64> {
+        let mut buf = vec![0; if skip == 0 { 0 } else { CHUNK }];
+        while skip > 0 {
+            let read = self.read_at(pos, len, &mut buf).ok().filter(|&n| n > 0)?;
+            for (i, _) in buf[..read].iter().enumerate().filter(|(_, b)| **b == b'\n') {
+                skip -= 1;
+                if skip == 0 {
+                    return Some(pos + i as u64 + 1);
+                }
+            }
+            pos += read as u64;
+        }
+        Some(pos)
+    }
+
+    /// The bytes of the line starting at `start`, with its `\n`
+    fn read_line(&self, start: u64, len: u64) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
+        let mut buf = vec![0; CHUNK];
+        let mut pos = start;
+        while pos < len {
+            let read = self.read_at(pos, len, &mut buf).ok().filter(|&n| n > 0)?;
+            let end = buf[..read].iter().position(|&b| b == b'\n');
+            line.extend_from_slice(&buf[..end.map_or(read, |i| i + 1)]);
+            if end.is_some() {
+                break;
+            }
+            pos += read as u64;
+        }
+        Some(line)
     }
 }
 
@@ -164,7 +238,7 @@ impl FileSource {
     fn new(path: &Path, follow: bool) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             file: Mutex::new(File::open(path)?),
-            index: RwLock::new(Index::new()),
+            index: RwLock::new(Index::new(EVERY)),
             stop: AtomicBool::new(false),
         });
 
@@ -201,6 +275,8 @@ struct Lines<'a> {
     shared: &'a Shared,
     next: usize,
     end: usize,
+    /// Offset of line `next`, once found
+    pos: Option<u64>,
     /// The bytes of the file starting at `buf_start`
     buf: Vec<u8>,
     buf_start: u64,
@@ -208,29 +284,19 @@ struct Lines<'a> {
 }
 
 impl Lines<'_> {
-    /// Make `buf` hold the file bytes from `start` to `end`, and more if it is cheap to
-    fn fill(&mut self, start: u64, end: u64, indexed: u64) {
-        let want = (end - start)
-            .max(self.read_size as u64)
-            .min(indexed - start);
+    /// Append the next `read_size` bytes (up to `len`) to `buf`. Returns false if there is
+    /// nothing more to read.
+    fn read_more(&mut self, len: u64) -> bool {
+        let end = self.buf_start + self.buf.len() as u64;
+        let old = self.buf.len();
+        self.buf.resize(old + self.read_size, 0);
         self.read_size = (self.read_size * 2).min(MAX_READ);
-
-        self.buf.clear();
-        self.buf_start = start;
-        let Ok(len) = usize::try_from(want) else {
-            return;
-        };
-        self.buf.resize(len, 0);
-        let mut file = self.shared.file.lock();
-        // shortcut: a failed read (the file shrank since indexing) leaves the buffer empty and
-        // shows empty lines until the next step re-indexes, like `FileSource::line`
-        if file
-            .seek(SeekFrom::Start(start))
-            .and_then(|_| file.read_exact(&mut self.buf))
-            .is_err()
-        {
-            self.buf.clear();
-        }
+        let read = self
+            .shared
+            .read_at(end, len, &mut self.buf[old..])
+            .unwrap_or(0);
+        self.buf.truncate(old + read);
+        read > 0
     }
 }
 
@@ -241,26 +307,54 @@ impl Iterator for Lines<'_> {
         if self.next >= self.end {
             return None;
         }
-        let (start, end, indexed) = {
-            let index = self.shared.index.read();
-            let start = *index.starts.get(self.next)?;
-            let end = index
-                .starts
-                .get(self.next + 1)
-                .copied()
-                .unwrap_or(index.len);
-            (start, end, index.len)
+        let len = self.shared.index.read().len;
+        let (at, skip, _) = self.shared.checkpoint(self.next)?;
+        let pos = match self.pos {
+            Some(pos) if pos < len => pos,
+            Some(_) => return None,
+            // shortcut: a failed read (the file shrank since indexing) shows empty lines until
+            // the next step re-indexes, like `FileSource::line`
+            None => {
+                if let Some(pos) = self.shared.skip_lines(at, skip, len) {
+                    pos
+                } else {
+                    self.next += 1;
+                    return Some(String::new());
+                }
+            }
         };
         self.next += 1;
 
-        let buffered = self.buf_start..self.buf_start + self.buf.len() as u64;
-        if !(buffered.contains(&start) && end <= buffered.end) {
-            self.fill(start, end, indexed);
+        // Reuse the buffer if it covers `pos`; consumed bytes are only dropped when refilling
+        if pos < self.buf_start || pos > self.buf_start + self.buf.len() as u64 {
+            self.buf.clear();
+            self.buf_start = pos;
         }
-
-        let from = usize::try_from(start - self.buf_start).ok()?;
-        let to = usize::try_from(end - self.buf_start).ok()?;
-        Some(decode_line(self.buf.get(from..to).unwrap_or_default()))
+        let mut off = usize::try_from(pos - self.buf_start).ok()?;
+        let mut searched = off;
+        let line_len = loop {
+            let avail = usize::try_from(len - self.buf_start)
+                .map_or(self.buf.len(), |n| n.min(self.buf.len()));
+            let found = self
+                .buf
+                .get(searched..avail)
+                .and_then(|b| b.iter().position(|&b| b == b'\n'));
+            if let Some(i) = found {
+                break searched + i + 1 - off;
+            }
+            searched = avail.max(searched);
+            // Drop the consumed bytes so a long run doesn't keep the whole file in memory
+            self.buf.drain(..off);
+            self.buf_start = pos;
+            searched -= off;
+            off = 0;
+            if !self.read_more(len) {
+                break searched;
+            }
+        };
+        let text = decode_line(&self.buf[off..off + line_len]);
+        self.pos = Some(pos + line_len as u64);
+        Some(text)
     }
 }
 
@@ -273,33 +367,18 @@ impl Drop for FileSource {
 
 impl DataSource for FileSource {
     fn line_count(&self) -> usize {
-        self.shared.index.read().starts.len()
+        self.shared.index.read().count
     }
 
     fn line(&self, idx: usize) -> Option<String> {
-        let (start, end) = {
-            let index = self.shared.index.read();
-            let start = *index.starts.get(idx)?;
-            (
-                start,
-                index.starts.get(idx + 1).copied().unwrap_or(index.len),
-            )
-        };
-
-        let mut bytes = vec![0; usize::try_from(end - start).ok()?];
-        {
-            let mut file = self.shared.file.lock();
-            // shortcut: a failed read (e.g the file shrank since indexing) shows an empty line
-            // until the next step re-indexes
-            if file
-                .seek(SeekFrom::Start(start))
-                .and_then(|_| file.read_exact(&mut bytes))
-                .is_err()
-            {
-                bytes.clear();
-            }
-        }
-
+        let (at, skip, len) = self.shared.checkpoint(idx)?;
+        // shortcut: a failed read (e.g the file shrank since indexing) shows an empty line
+        // until the next step re-indexes
+        let bytes = self
+            .shared
+            .skip_lines(at, skip, len)
+            .and_then(|start| self.shared.read_line(start, len))
+            .unwrap_or_default();
         Some(decode_line(&bytes))
     }
 
@@ -308,6 +387,7 @@ impl DataSource for FileSource {
             shared: &self.shared,
             next: range.start,
             end: range.end,
+            pos: None,
             buf: Vec::new(),
             buf_start: 0,
             read_size: FIRST_READ,
@@ -362,7 +442,13 @@ mod tests {
 
         /// An indexed source that does not follow the file: call `step` to catch up
         fn source(&self) -> FileSource {
+            self.source_every(4)
+        }
+
+        /// Like `source`, with a checkpoint every `every` lines
+        fn source_every(&self, every: usize) -> FileSource {
             let src = FileSource::new(&self.0, false).unwrap();
+            src.shared.index.write().every = every;
             src.shared.step().unwrap();
             src
         }
@@ -492,6 +578,93 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(got, want, "range {range:?}");
         }
+    }
+
+    #[test]
+    fn random_access_matches_str_lines_around_checkpoints() {
+        for every in [1, 2, 4, 7] {
+            // Few enough lines to be exhaustive, enough for many checkpoints
+            let text = random_text(60);
+            let expected: Vec<_> = text.lines().collect();
+            let file = TempFile::new(text.as_bytes());
+            let src = file.source_every(every);
+            assert_eq!(
+                src.shared.index.read().starts.len(),
+                expected.len().div_ceil(every)
+            );
+            assert_eq!(src.line_count(), expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    src.line(i).as_deref(),
+                    Some(*want),
+                    "every {every} line {i}"
+                );
+                for len in [1, 3, every, every + 1] {
+                    let got: Vec<_> = src.lines(i..i + len).collect();
+                    let end = (i + len).min(expected.len());
+                    assert_eq!(got, expected[i..end], "every {every} range {i}+{len}");
+                }
+            }
+            assert_eq!(src.line(expected.len()), None);
+        }
+    }
+
+    #[test]
+    fn growth_across_a_checkpoint_and_unterminated_tail_on_one() {
+        let file = TempFile::new(b"a\nb\nc\n");
+        let src = file.source_every(4);
+        assert_eq!(lines(&src), ["a", "b", "c"]);
+
+        // Line 3 is a checkpoint and starts out unterminated, then grows
+        file.append(b"d");
+        src.shared.step().unwrap();
+        assert_eq!(lines(&src), ["a", "b", "c", "d"]);
+        assert!(!src.last_line_terminated());
+
+        file.append(b"dd\ne\nf\ng\nh\ni");
+        src.shared.step().unwrap();
+        assert_eq!(lines(&src), ["a", "b", "c", "ddd", "e", "f", "g", "h", "i"]);
+        assert_eq!(src.lines(3..9).count(), 6);
+        assert_eq!(src.shared.index.read().starts.len(), 3);
+
+        // A trailing newline right on a checkpoint doesn't start a line
+        let file = TempFile::new(b"a\nb\nc\nd\n");
+        let src = file.source_every(4);
+        assert_eq!(src.line_count(), 4);
+        file.append(b"e\n");
+        src.shared.step().unwrap();
+        assert_eq!(src.line(4).as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn truncation_after_several_checkpoints() {
+        let text = random_text(40);
+        let file = TempFile::new(text.as_bytes());
+        let src = file.source_every(4);
+        assert_eq!(src.line_count(), 41);
+
+        File::create(&file.0)
+            .unwrap()
+            .write_all(b"1\n2\n3\n4\n5\n6\n")
+            .unwrap();
+        assert!(src.shared.step().unwrap());
+        assert_eq!(lines(&src), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(src.shared.index.read().every, 4);
+        assert_eq!(src.lines(5..9).collect::<Vec<_>>(), ["6"]);
+    }
+
+    #[test]
+    fn a_line_longer_than_one_read_is_found_and_skipped() {
+        let long = "z".repeat(3 * super::CHUNK + 5);
+        let text = format!("a\n{long}\n{long}\nb\nc\n{long}");
+        let file = TempFile::new(text.as_bytes());
+        let src = file.source_every(2);
+        let expected: Vec<_> = text.lines().collect();
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(src.line(i).as_deref(), Some(*want), "line {i}");
+        }
+        assert_eq!(src.lines(0..9).collect::<Vec<_>>(), expected);
+        assert_eq!(src.lines(3..9).collect::<Vec<_>>(), expected[3..]);
     }
 
     #[test]

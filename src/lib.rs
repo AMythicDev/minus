@@ -71,7 +71,8 @@
 //! * At most one million search matches are kept, so a pattern that matches every line of a huge
 //!   file can't use up memory.
 //! * [`FileSource`](source::FileSource) turns invalid UTF-8 into `U+FFFD`, reads very long lines
-//!   whole, and doesn't notice a file that was replaced (as opposed to appended to or truncated).
+//!   whole, keeps only a sparse line index (so finding a line reads up to 128 lines), and doesn't
+//!   notice a file that was replaced (as opposed to appended to or truncated).
 //!
 //! # Examples
 //!

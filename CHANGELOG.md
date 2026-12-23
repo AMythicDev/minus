@@ -38,6 +38,7 @@ This file documents all changes made to the project and is updated before each r
 * A search on a large, wrapped text finds its first match about 5x faster, because lines that cannot match are no longer wrapped, and the
   pager stays responsive while it scans.
 * Scans run in short slices between keypresses, and nothing is scanned at all while wrapping is on and no search is active.
+* `FileSource` keeps a sparse line index (one offset per 128 lines) instead of one per line: a 3M-line file needs about 4 MB of memory instead of 28 MB, at the cost of reading up to 128 lines to find one.
 
 ## v5.8.0 [2026-09-19]
 ### Added
