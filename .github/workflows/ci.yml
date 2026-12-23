@@ -69,8 +69,6 @@ jobs:
       run: cargo check --example=msg-tokio --features=dynamic_output
     - name: Static
       run: cargo check --example=static --features=static_output
-    - name: Less-rs
-      run: cargo check --example=less-rs --features=dynamic_output
     - name: Color output
       run: cargo check --example=color-output --features=static_output
     - name: Large Lines

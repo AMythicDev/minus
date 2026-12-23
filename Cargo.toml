@@ -25,15 +25,15 @@ textwrap = { version = "~0.16", default-features = false, features = ["unicode-w
 thiserror = "^2"
 regex = { version = "^1", optional = true }
 crossbeam-channel = "^0.5"
-parking_lot = "0.12.1"
+parking_lot = "0.13.0"
 arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
-rustyline = { version = "18.0.0", default-features = false, features = ["custom-bindings"], optional = true }
+rustyline = { version = "19.0.0", default-features = false, features = ["custom-bindings"], optional = true }
 
 [features]
-search = [ "regex", "dep:rustyline" ]
+search = [ "dep:regex", "dep:rustyline" ]
 static_output = []
 dynamic_output = []
-clipboard = ["arboard"]
+clipboard = ["dep:arboard"]
 
 [dev-dependencies]
 tokio = { version = "^1.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
@@ -51,11 +51,6 @@ required-features = ["dynamic_output"]
 [[example]]
 name = "file-source"
 path = "examples/file-source.rs"
-required-features = ["dynamic_output"]
-
-[[example]]
-name = "less-rs"
-path = "examples/less-rs.rs"
 required-features = ["dynamic_output"]
 
 [[example]]

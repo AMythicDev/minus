@@ -32,6 +32,7 @@ This file documents all changes made to the project and is updated before each r
 * A search that is still looking for its first match no longer moves the view after the user has scrolled.
 
 ### Removed
+* The `less-rs` example: it was nearly identical to the `file-source` example.
 * `Pager::set_text`, `Pager::push_str` and `fmt::Write for Pager`, and the `SetData` / `AppendData` commands behind them: text is no longer
   copied into the pager. Put it in a `DataSource` (`InMemorySource` has `append`, `fmt::Write` and `From<&str>`) and use `Pager::set_data_source`.
 * `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.
