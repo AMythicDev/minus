@@ -60,8 +60,8 @@
 //!
 //! Some things to know:
 //! * minus only reads from a source. If your text grows while the pager runs, grow it yourself
-//!   (an [`InMemorySource`](source::InMemorySource) shared as `Arc<Mutex<_>>` is the usual way)
-//!   and minus notices. Return `true` from [`DataSource::is_complete`](source::DataSource::is_complete) if it never will, to save
+//!   (an [`InMemorySource`](source::InMemorySource) handle cloned for the pager is the usual
+//!   way) and minus notices. Return `true` from [`DataSource::is_complete`](source::DataSource::is_complete) if it never will, to save
 //!   the checks.
 //! * Jumping to a line (`G`, `<n>G`), scrolling and resizing never wait for the whole text to be
 //!   read. Things that need every line (the longest line while horizontal scrolling, the number
@@ -78,9 +78,7 @@
 //!
 //! ```rust,no_run
 //! use minus::{MinusError, Pager, source::InMemorySource};
-//! use parking_lot::Mutex;
 //! use std::{
-//!     sync::Arc,
 //!     thread::{spawn, sleep},
 //!     time::Duration
 //! };
@@ -90,7 +88,7 @@
 //!
 //! fn main() -> Result<(), MinusError> {
 //!     // Initialize the pager with a shared in-memory source
-//!     let source = Arc::new(Mutex::new(InMemorySource::new()));
+//!     let source = InMemorySource::new();
 //!     let mut pager = Pager::new();
 //!     # #[cfg(feature = "dynamic_output")]
 //!     pager.set_data_source(source.clone())?;
@@ -101,7 +99,7 @@
 //!
 //!     for i in 0..=100_u32 {
 //!         // Feed the source; minus polls it and updates the display
-//!         source.lock().append(&format!("{i}\n"));
+//!         source.append(&format!("{i}\n"));
 //!         sleep(Duration::from_millis(100));
 //!     }
 //!     # #[cfg(feature = "dynamic_output")]
@@ -114,8 +112,7 @@
 //!
 //! ```rust,no_run
 //! use minus::{MinusError, Pager, source::InMemorySource};
-//! use parking_lot::Mutex;
-//! use std::{sync::Arc, time::Duration};
+//! use std::time::Duration;
 //!
 //! # #[cfg(feature = "dynamic_output")]
 //! use minus::dynamic_paging;
@@ -125,14 +122,14 @@
 //! #[tokio::main]
 //! async fn main() -> Result<(), MinusError> {
 //!     // Initialize the pager with a shared in-memory source
-//!     let source = Arc::new(Mutex::new(InMemorySource::new()));
+//!     let source = InMemorySource::new();
 //!     let mut pager = Pager::new();
 //!     # #[cfg(feature = "dynamic_output")]
 //!     pager.set_data_source(source.clone())?;
 //!     // Asynchronously feed the source; minus polls it and updates the display
 //!     let increment = async {
 //!         for i in 0..=100_u32 {
-//!             source.lock().append(&format!("{i}\n"));
+//!             source.append(&format!("{i}\n"));
 //!             sleep(Duration::from_millis(100)).await;
 //!         }
 //!         Result::<_, MinusError>::Ok(())

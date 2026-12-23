@@ -33,15 +33,13 @@ use crate::search::SearchOpts;
 ///
 /// ```
 /// use minus::{Pager, source::InMemorySource};
-/// use parking_lot::Mutex;
-/// use std::sync::Arc;
 ///
-/// let source = Arc::new(Mutex::new(InMemorySource::new()));
+/// let source = InMemorySource::new();
 /// let mut pager = Pager::new();
 ///
 /// // minus reads lines from this source; the app feeds it through its own means
 /// pager.set_data_source(source.clone()).unwrap();
-/// source.lock().append("Hello World\n");
+/// source.append("Hello World\n");
 #[derive(Clone)]
 pub struct Pager {
     pub(crate) tx: Sender<Command>,
@@ -66,9 +64,9 @@ impl Pager {
     /// The source becomes the single storage of the text: minus reads lines from it on demand
     /// and never writes text into it. Sources that grow over time (dynamic feeds) are fed by
     /// the application itself through its own means; minus notices new data while the pager
-    /// runs. Sources shared across threads should be wrapped in a mutex, for example
-    /// `Arc<Mutex<InMemorySource>>`, which itself implements
-    /// [`DataSource`].
+    /// runs. An [`InMemorySource`](crate::source::InMemorySource) is a shared handle: give the
+    /// pager a clone and keep the original to feed it. A source of your own that is shared across
+    /// threads can be wrapped in an `Arc<Mutex<_>>`, which implements [`DataSource`] too.
     ///
     /// # Errors
     /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data

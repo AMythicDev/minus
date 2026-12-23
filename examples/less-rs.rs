@@ -8,23 +8,21 @@
 //requests. Libraries like anyhow and thiserror are generally preferred and minus
 //also uses thiserror
 
-use parking_lot::Mutex;
 use std::env::args;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::sync::Arc;
 use std::thread;
 
 fn read_file(
     name: String,
-    source: Arc<Mutex<minus::source::InMemorySource>>,
+    source: minus::source::InMemorySource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let file = File::open(name)?;
     let mut buff = String::new();
     let mut buf_reader = BufReader::new(file);
     buf_reader.read_to_string(&mut buff)?;
     // Feed the source; minus polls it and updates the display
-    source.lock().append(&buff);
+    source.append(&buff);
     Ok(())
 }
 
@@ -42,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Get the filename
     let filename = arguments[1].clone();
     // Initialize the configuration
-    let source = Arc::new(Mutex::new(minus::source::InMemorySource::new()));
+    let source = minus::source::InMemorySource::new();
     let output = minus::Pager::new();
     output.set_prompt(&filename)?;
     output.set_data_source(source.clone())?;

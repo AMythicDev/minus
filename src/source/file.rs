@@ -14,7 +14,6 @@
 //! * Read errors surface as empty lines.
 
 use std::{
-    borrow::Cow,
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     ops::Range,
@@ -190,11 +189,11 @@ impl FileSource {
 
 /// Turn the raw bytes of a line into text, like `str::lines` would give it: without the trailing
 /// `\n` and a `\r` right before it, and with invalid UTF-8 replaced
-fn decode_line(mut bytes: &[u8]) -> Cow<'static, str> {
+fn decode_line(mut bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_suffix(b"\n") {
         bytes = rest.strip_suffix(b"\r").unwrap_or(rest);
     }
-    Cow::Owned(String::from_utf8_lossy(bytes).into_owned())
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Reads consecutive lines with few, large reads instead of a seek and a read for each
@@ -235,8 +234,8 @@ impl Lines<'_> {
     }
 }
 
-impl<'a> Iterator for Lines<'a> {
-    type Item = Cow<'a, str>;
+impl Iterator for Lines<'_> {
+    type Item = String;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.next >= self.end {
@@ -277,7 +276,7 @@ impl DataSource for FileSource {
         self.shared.index.read().starts.len()
     }
 
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
+    fn line(&self, idx: usize) -> Option<String> {
         let (start, end) = {
             let index = self.shared.index.read();
             let start = *index.starts.get(idx)?;
@@ -304,7 +303,7 @@ impl DataSource for FileSource {
         Some(decode_line(&bytes))
     }
 
-    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = String> + 'a> {
         Box::new(Lines {
             shared: &self.shared,
             next: range.start,
@@ -377,7 +376,7 @@ mod tests {
 
     fn lines(src: &FileSource) -> Vec<String> {
         (0..src.line_count())
-            .map(|i| src.line(i).unwrap().into_owned())
+            .map(|i| src.line(i).unwrap())
             .collect()
     }
 

@@ -104,7 +104,6 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         if !out.is_tty() {
             let lines: Vec<String> = (0..ps.data_source.line_count())
                 .filter_map(|idx| ps.data_source.line(idx))
-                .map(std::borrow::Cow::into_owned)
                 .collect();
             write_raw_lines(&mut *out, &lines, None)?;
             drop(out);

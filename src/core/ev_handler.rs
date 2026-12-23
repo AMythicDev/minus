@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn appended_lines_are_served_from_source() {
         let mut ps = PagerState::new().unwrap();
-        let mut source = InMemorySource::new();
+        let source = InMemorySource::new();
         source.append(&format!("{TEST_STR}\n"));
         source.append(TEST_STR);
         ps.data_source = Box::new(source);

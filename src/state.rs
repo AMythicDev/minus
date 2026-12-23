@@ -424,7 +424,7 @@ impl PagerState {
         self.screen.line_count = count;
         let open = count > 0 && !self.data_source.last_line_terminated();
         self.screen.tail_line = if open {
-            self.data_source.line(count - 1).map(Cow::into_owned)
+            self.data_source.line(count - 1)
         } else {
             None
         };
@@ -809,7 +809,7 @@ impl PagerState {
         let help_text = self.input_classifier.format_help().unwrap_or_default();
 
         // The help screen gets its own complete source; the pager's source is restored on exit
-        let mut help_source = InMemorySource::from(help_text);
+        let help_source = InMemorySource::from(help_text);
         help_source.finish();
 
         let saved = HelpState {

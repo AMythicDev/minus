@@ -298,7 +298,7 @@ mod source_appends {
     fn state_with_source(cols: usize, chunks: &[&str]) -> PagerState {
         // Appends merge into an unterminated last line inside the source, mimicking a dynamic
         // feed. The full reformat then tracks the unterminated rows like the old append path.
-        let mut source = InMemorySource::new();
+        let source = InMemorySource::new();
         for chunk in chunks {
             source.append(chunk);
         }

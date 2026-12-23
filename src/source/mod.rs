@@ -16,21 +16,21 @@
 //! assert_eq!(source.line(0).as_deref(), Some("Hello"));
 //! ```
 //!
-//! Sources that are fed while the pager runs can be shared across threads by wrapping them
-//! in a mutex:
+//! An [`InMemorySource`] is a shared handle: clone it to give the pager one handle and keep
+//! another to feed it from any thread.
 //! ```
 //! use minus::source::{DataSource, InMemorySource};
-//! use parking_lot::Mutex;
-//! use std::sync::Arc;
 //!
-//! let source = Arc::new(Mutex::new(InMemorySource::new()));
-//! // `Arc<Mutex<InMemorySource>>` implements `DataSource` itself
+//! let source = InMemorySource::new();
 //! let dyn_source: Box<dyn DataSource> = Box::new(source.clone());
 //!
-//! source.lock().append("Hello\n");
+//! source.append("Hello\n");
 //! assert_eq!(dyn_source.line_count(), 1);
 //! assert_eq!(dyn_source.line(0).as_deref(), Some("Hello"));
 //! ```
+//!
+//! A source of your own that is fed while the pager runs can be shared by wrapping it in an
+//! `Arc<Mutex<_>>`, which implements [`DataSource`] whenever what it holds does.
 //!
 //! # Implementing a custom source
 //! Any type that can answer "how many lines do you have?" and "give me line N" can be a data
@@ -46,7 +46,6 @@
 //!
 //! ```rust
 //! use minus::source::DataSource;
-//! use std::borrow::Cow;
 //!
 //! struct Numbers;
 //!
@@ -56,13 +55,13 @@
 //!     }
 //!
 //!     // The line without its newline, or `None` past the end
-//!     fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
-//!         (idx < 1_000_000).then(|| Cow::Owned(format!("line {idx}")))
+//!     fn line(&self, idx: usize) -> Option<String> {
+//!         (idx < 1_000_000).then(|| format!("line {idx}"))
 //!     }
 //! }
 //! ```
 
-use std::{borrow::Cow, fmt, ops::Range, sync::Arc};
+use std::{fmt, ops::Range, sync::Arc};
 
 use parking_lot::Mutex;
 
@@ -106,8 +105,12 @@ pub trait DataSource: Send + Sync + 'static {
     /// trailing `\n` and a `\r` immediately preceding it)
     ///
     /// Returns [`None`] if `idx` is out of bounds.
+    ///
+    /// The line is returned as an owned [`String`], so a source can build it on the spot (decode
+    /// it, compute it, read it from disk) or copy it out from behind a lock, without having to
+    /// lend out a borrow of its own storage.
     #[must_use]
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>>;
+    fn line(&self, idx: usize) -> Option<String>;
 
     /// The lines in `range`, in order, as [`line`](Self::line) returns them
     ///
@@ -115,7 +118,7 @@ pub trait DataSource: Send + Sync + 'static {
     /// whenever it scans or formats a stretch of text, so sources where reading consecutive
     /// lines is much cheaper than reading them one by one (a file, a database) should
     /// override this. The default calls [`line`](Self::line) for each index.
-    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = String> + 'a> {
         Box::new(range.map_while(move |idx| self.line(idx)))
     }
 
@@ -138,6 +141,12 @@ pub trait DataSource: Send + Sync + 'static {
 /// single [`String`] with a byte-offset index over the line starts, making random access to
 /// any line cheap while keeping the memory usage to the text itself.
 ///
+/// # Sharing
+/// An `InMemorySource` is a handle to its text, like an [`Arc`]: [`clone`](Clone::clone) gives
+/// another handle to the *same* text, not a copy. Give one handle to the pager and keep another
+/// to feed it, from any thread. Everything that changes the text takes `&self`, and the text
+/// is guarded by a single lock, so a reader never sees half of an append.
+///
 /// # Example
 /// ```
 /// use minus::source::{DataSource, InMemorySource};
@@ -149,10 +158,22 @@ pub trait DataSource: Send + Sync + 'static {
 /// source.append(" and everyone");
 /// assert_eq!(source.line_count(), 1);
 /// assert_eq!(source.line(0).as_deref(), Some("Hello World and everyone"));
+///
+/// // Another handle sees the same text, and can write to it without being `mut`
+/// let feed = source.clone();
+/// writeln!(&feed, "!").unwrap();
+/// assert_eq!(source.line(0).as_deref(), Some("Hello World and everyone!"));
+/// assert_eq!(source.line_count(), 1);
 /// ```
 #[allow(clippy::module_name_repetitions)]
 #[derive(Clone, Debug, Default)]
 pub struct InMemorySource {
+    inner: Arc<Mutex<Contents>>,
+}
+
+/// What an [`InMemorySource`] guards, all behind one lock so the three parts never disagree
+#[derive(Debug, Default)]
+struct Contents {
     /// The entire text stored exactly once
     text: String,
     /// Byte offset of the start of each line
@@ -161,19 +182,8 @@ pub struct InMemorySource {
     complete: bool,
 }
 
-impl InMemorySource {
-    /// Create an empty source
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Append raw text to the end of the source
-    ///
-    /// If the last line of the source is unterminated (i.e, the source is not empty and does
-    /// not end with a newline), the incoming text is part of that line so it merges into it.
-    /// Otherwise the text starts a new line. An empty text changes nothing.
-    pub fn append(&mut self, s: &str) {
+impl Contents {
+    fn append(&mut self, s: &str) {
         if s.is_empty() {
             return;
         }
@@ -201,63 +211,7 @@ impl InMemorySource {
         }
     }
 
-    /// Replace the entire text with `s`
-    ///
-    /// This resets everything including the completion state — replacing the content voids a
-    /// previous [`Self::finish`] promise, so the source becomes incomplete again until
-    /// [`Self::finish`] is called.
-    pub fn replace(&mut self, s: &str) {
-        self.text.clear();
-        self.line_starts.clear();
-        self.complete = false;
-        self.append(s);
-    }
-
-    /// Mark the source as complete, i.e, no more data will ever arrive
-    ///
-    /// The last line stays as it is. minus uses this to skip re-checking the source for new
-    /// data while the pager runs.
-    pub const fn finish(&mut self) {
-        self.complete = true;
-    }
-}
-
-impl fmt::Write for InMemorySource {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.append(s);
-        Ok(())
-    }
-}
-
-impl<T> From<T> for InMemorySource
-where
-    T: AsRef<str>,
-{
-    fn from(s: T) -> Self {
-        let mut source = Self::new();
-        source.append(s.as_ref());
-        source
-    }
-}
-
-/// Each element is appended as raw text in order, consistent with [`InMemorySource::append`].
-/// Collecting elements that do not end with a newline merges them into one line.
-impl FromIterator<String> for InMemorySource {
-    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
-        let mut source = Self::new();
-        for s in iter {
-            source.append(&s);
-        }
-        source
-    }
-}
-
-impl DataSource for InMemorySource {
-    fn line_count(&self) -> usize {
-        self.line_starts.len()
-    }
-
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
+    fn line(&self, idx: usize) -> Option<&str> {
         let start = *self.line_starts.get(idx)?;
         // The line ends where the next line starts, or at the end of the text for the last
         // line.
@@ -277,15 +231,102 @@ impl DataSource for InMemorySource {
                 end -= 1;
             }
         }
-        Some(Cow::Borrowed(&self.text[start..end]))
+        Some(&self.text[start..end])
+    }
+}
+
+impl InMemorySource {
+    /// Create an empty source
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append raw text to the end of the source
+    ///
+    /// If the last line of the source is unterminated (i.e, the source is not empty and does
+    /// not end with a newline), the incoming text is part of that line so it merges into it.
+    /// Otherwise the text starts a new line. An empty text changes nothing.
+    pub fn append(&self, s: &str) {
+        self.inner.lock().append(s);
+    }
+
+    /// Replace the entire text with `s`
+    ///
+    /// This resets everything including the completion state — replacing the content voids a
+    /// previous [`Self::finish`] promise, so the source becomes incomplete again until
+    /// [`Self::finish`] is called.
+    pub fn replace(&self, s: &str) {
+        let mut text = self.inner.lock();
+        text.text.clear();
+        text.line_starts.clear();
+        text.complete = false;
+        text.append(s);
+    }
+
+    /// Mark the source as complete, i.e, no more data will ever arrive
+    ///
+    /// The last line stays as it is. minus uses this to skip re-checking the source for new
+    /// data while the pager runs.
+    pub fn finish(&self) {
+        self.inner.lock().complete = true;
+    }
+}
+
+impl fmt::Write for InMemorySource {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.append(s);
+        Ok(())
+    }
+}
+
+/// Lets `writeln!(&source, ..)` write through a shared handle that is not `mut`
+impl fmt::Write for &InMemorySource {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.append(s);
+        Ok(())
+    }
+}
+
+impl<T> From<T> for InMemorySource
+where
+    T: AsRef<str>,
+{
+    fn from(s: T) -> Self {
+        let source = Self::new();
+        source.append(s.as_ref());
+        source
+    }
+}
+
+/// Each element is appended as raw text in order, consistent with [`InMemorySource::append`].
+/// Collecting elements that do not end with a newline merges them into one line.
+impl FromIterator<String> for InMemorySource {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        let source = Self::new();
+        for s in iter {
+            source.append(&s);
+        }
+        source
+    }
+}
+
+impl DataSource for InMemorySource {
+    fn line_count(&self) -> usize {
+        self.inner.lock().line_starts.len()
+    }
+
+    fn line(&self, idx: usize) -> Option<String> {
+        self.inner.lock().line(idx).map(str::to_owned)
     }
 
     fn last_line_terminated(&self) -> bool {
-        self.text.is_empty() || self.text.ends_with('\n')
+        let text = self.inner.lock();
+        text.text.is_empty() || text.text.ends_with('\n')
     }
 
     fn is_complete(&self) -> bool {
-        self.complete
+        self.inner.lock().complete
     }
 }
 
@@ -294,13 +335,8 @@ impl<S: DataSource + ?Sized> DataSource for Mutex<S> {
         self.lock().line_count()
     }
 
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
-        // The MutexGuard temporary cannot outlive this call, so the borrowed variant of the
-        // inner source cannot escape the lock. Materialize the line into an owned Cow
-        // instead.
-        self.lock()
-            .line(idx)
-            .map(|cow| Cow::Owned(cow.into_owned()))
+    fn line(&self, idx: usize) -> Option<String> {
+        self.lock().line(idx)
     }
 
     fn last_line_terminated(&self) -> bool {
@@ -317,13 +353,11 @@ impl<S: DataSource + ?Sized> DataSource for Arc<S> {
         self.as_ref().line_count()
     }
 
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
-        // The data lives as long as the Arc, so the borrowed variant can be returned
-        // directly without copying.
+    fn line(&self, idx: usize) -> Option<String> {
         self.as_ref().line(idx)
     }
 
-    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+    fn lines<'a>(&'a self, range: Range<usize>) -> Box<dyn Iterator<Item = String> + 'a> {
         self.as_ref().lines(range)
     }
 
@@ -355,7 +389,7 @@ mod tests {
 
     #[test]
     fn append_starts_new_line_after_terminated() {
-        let mut src = InMemorySource::new();
+        let src = InMemorySource::new();
         src.append("abc\n");
         assert_eq!(src.line_count(), 1);
         assert_eq!(src.line(0).as_deref(), Some("abc"));
@@ -369,7 +403,7 @@ mod tests {
 
     #[test]
     fn append_merges_into_unterminated_line() {
-        let mut src = InMemorySource::new();
+        let src = InMemorySource::new();
         src.append("abc");
         assert_eq!(src.line_count(), 1);
         assert_eq!(src.line(0).as_deref(), Some("abc"));
@@ -388,7 +422,7 @@ mod tests {
 
     #[test]
     fn append_multiline_merges_first_line() {
-        let mut src = InMemorySource::new();
+        let src = InMemorySource::new();
         src.append("abc");
         src.append("def\nghi\n");
         assert_eq!(src.line_count(), 2);
@@ -400,7 +434,7 @@ mod tests {
 
     #[test]
     fn append_empty_text_is_noop() {
-        let mut src = InMemorySource::new();
+        let src = InMemorySource::new();
         src.append("abc\n");
         src.append("");
         assert_eq!(src.line_count(), 1);
@@ -490,7 +524,7 @@ mod tests {
 
     #[test]
     fn replace_resets_everything() {
-        let mut src = InMemorySource::from("old\ntext\n");
+        let src = InMemorySource::from("old\ntext\n");
         src.finish();
         assert!(src.is_complete());
 
@@ -504,7 +538,7 @@ mod tests {
 
     #[test]
     fn finish_marks_complete() {
-        let mut src = InMemorySource::from("abc\n");
+        let src = InMemorySource::from("abc\n");
         assert!(!src.is_complete());
         src.finish();
         assert!(src.is_complete());
@@ -565,7 +599,54 @@ mod tests {
     }
 
     #[test]
-    fn shared_source_through_arc_zero_copy() {
+    fn clones_are_handles_to_the_same_text() {
+        let mut source = InMemorySource::new();
+        let other = source.clone();
+
+        writeln!(source, "from the first").unwrap();
+        writeln!(&other, "from the second").unwrap();
+        assert_eq!(source.line_count(), 2);
+        assert_eq!(other.line(1).as_deref(), Some("from the second"));
+
+        // Completion and replacing are shared too
+        other.finish();
+        assert!(source.is_complete());
+        source.replace("new\n");
+        assert_eq!(other.line_count(), 1);
+        assert!(!other.is_complete());
+    }
+
+    #[test]
+    fn feeding_from_threads_never_shows_half_an_append() {
+        let source = InMemorySource::new();
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let handle = source.clone();
+                std::thread::spawn(move || {
+                    for i in 0..500 {
+                        handle.append(&format!("thread {t} line {i}\nsecond half\n"));
+                    }
+                })
+            })
+            .collect();
+        // Read while they write: lines always come in whole pairs
+        while source.line_count() < 4000 {
+            let count = source.line_count();
+            for idx in (0..count).step_by(2).take(50) {
+                assert!(source.line(idx).unwrap().starts_with("thread "));
+                if let Some(next) = source.line(idx + 1) {
+                    assert_eq!(next, "second half");
+                }
+            }
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(source.line_count(), 4000);
+    }
+
+    #[test]
+    fn shared_source_through_arc() {
         let source = Arc::new(InMemorySource::from("abc\ndef\n"));
         let dyn_source: Box<dyn DataSource> = Box::new(source);
 
@@ -581,11 +662,7 @@ mod tests {
     #[test]
     fn lines_defaults_to_calling_line() {
         let src = InMemorySource::from("a\nb\nc\n");
-        let all = |range| {
-            src.lines(range)
-                .map(std::borrow::Cow::into_owned)
-                .collect::<Vec<_>>()
-        };
+        let all = |range| src.lines(range).collect::<Vec<_>>();
 
         assert_eq!(all(0..3), ["a", "b", "c"]);
         assert_eq!(all(1..2), ["b"]);

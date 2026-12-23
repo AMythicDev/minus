@@ -1,11 +1,9 @@
 mod source_reformat {
     use crate::source::InMemorySource;
     use crate::state::PagerState;
-    use parking_lot::Mutex;
-    use std::sync::Arc;
 
     fn source_from_chunks(chunks: &[&str]) -> InMemorySource {
-        let mut source = InMemorySource::new();
+        let source = InMemorySource::new();
         for chunk in chunks {
             source.append(chunk);
         }
@@ -122,26 +120,26 @@ mod source_reformat {
         ];
 
         let mut ps = PagerState::new().unwrap();
-        let source = Arc::new(Mutex::new(source_from_chunks(&[LINES[0]])));
+        let source = source_from_chunks(&[LINES[0]]);
         ps.data_source = Box::new(source.clone());
 
         ps.reformat_display();
         assert_eq!(ps.all_rows(), vec![LINES[0].to_owned()]);
 
-        source.lock().append(LINES[1]);
+        source.append(LINES[1]);
         ps.reformat_display();
 
         let line = LINES[..2].join("");
         assert_eq!(ps.all_rows(), vec![line]);
 
-        source.lock().append(LINES[2]);
+        source.append(LINES[2]);
         ps.reformat_display();
 
         let mut line = LINES[..3].join("");
         line.pop();
         assert_eq!(ps.all_rows(), vec![line]);
 
-        source.lock().append(LINES[3]);
+        source.append(LINES[3]);
         ps.reformat_display();
 
         let joined = LINES.join("");
@@ -386,13 +384,13 @@ mod line_numbers {
 
 mod state {
     use crate::{LineNumbers, cursor::ViewCursor, source::InMemorySource, state::PagerState};
-    use parking_lot::Mutex;
+
     use std::fmt::Write as _;
-    use std::sync::Arc;
+
     use std::time::Duration;
 
     fn numbered_source(lines: usize) -> InMemorySource {
-        let mut source = InMemorySource::new();
+        let source = InMemorySource::new();
         for i in 0..lines {
             source.append(&format!("line {i}\n"));
         }
@@ -983,8 +981,8 @@ mod state {
         // Chunks that end mid-line, merge into the open last line, wrap, and grow the number
         // of digits in the line number gutter (9 -> 10 and 99 -> 100 lines)
         for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
-            let source = Arc::new(Mutex::new(InMemorySource::new()));
-            let new_state = |source: &Arc<Mutex<InMemorySource>>| {
+            let source = InMemorySource::new();
+            let new_state = |source: &InMemorySource| {
                 let mut ps = PagerState::new().unwrap();
                 ps.cols = 15;
                 ps.line_numbers = line_numbers;
@@ -1012,7 +1010,7 @@ mod state {
                     3 => format!("tail {step} "),
                     _ => format!("line {step}\n"),
                 };
-                source.lock().append(&chunk);
+                source.append(&chunk);
 
                 if ps.source_changed(ps.data_source.as_ref()) {
                     ps.refresh_from_source();
@@ -1035,14 +1033,14 @@ mod state {
 
     #[test]
     fn refresh_falls_back_to_a_full_scan_when_the_source_shrinks() {
-        let source = Arc::new(Mutex::new(numbered_source(50)));
+        let source = numbered_source(50);
         let mut ps = PagerState::new().unwrap();
         ps.screen.line_wrapping = false;
         ps.data_source = Box::new(source.clone());
         ps.reformat_display();
         assert_eq!(ps.screen.max_line_length, "line 49".len());
 
-        source.lock().replace("only\n");
+        source.replace("only\n");
         ps.refresh_from_source();
         ps.finish_scan();
         assert_eq!(ps.all_rows(), ["only"]);
@@ -1053,13 +1051,13 @@ mod state {
     #[test]
     fn source_changed_tracks_appends() {
         let mut ps = PagerState::new().unwrap();
-        // The shared Arc<Mutex<InMemorySource>> pattern a dynamic feed uses
-        let source = Arc::new(Mutex::new(InMemorySource::new()));
+        // The shared InMemorySource pattern a dynamic feed uses
+        let source = InMemorySource::new();
         ps.data_source = Box::new(source.clone());
 
         // Nothing scanned yet: any append is a line-count change
         assert!(!ps.source_changed(ps.data_source.as_ref()));
-        source.lock().append("abc\n");
+        source.append("abc\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
 
         ps.reformat_display();
@@ -1067,34 +1065,34 @@ mod state {
         assert!(!ps.source_changed(ps.data_source.as_ref()));
 
         // Appending a new line grows the count
-        source.lock().append("def");
+        source.append("def");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.reformat_display();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
 
         // Appending into the open tail without a newline changes only the tail
-        source.lock().append("ghi");
+        source.append("ghi");
         assert!(ps.source_changed(ps.data_source.as_ref()));
 
         // Terminating the tail changes it too
-        source.lock().append("\n");
+        source.append("\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.reformat_display();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
 
         // Terminating a tail whose text stays the same is a change too
-        source.lock().append("jkl");
+        source.append("jkl");
         ps.refresh_from_source();
         ps.finish_scan();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
-        source.lock().append("\n");
+        source.append("\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.refresh_from_source();
         ps.finish_scan();
         assert!(ps.screen.tail_line.is_none());
 
         // A complete source short-circuits the check
-        source.lock().finish();
+        source.finish();
         assert!(!ps.source_changed(ps.data_source.as_ref()));
     }
 

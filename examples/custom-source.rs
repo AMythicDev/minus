@@ -9,7 +9,7 @@
 // a database table, a memory-mapped file, a log kept in a ring buffer, and so on.
 
 use minus::{Pager, dynamic_paging, source::DataSource};
-use std::{borrow::Cow, env::args};
+use std::env::args;
 
 /// `lines` lines of made up log output, none of which is stored
 struct GeneratedLog {
@@ -22,18 +22,18 @@ impl DataSource for GeneratedLog {
     }
 
     // A line without its trailing newline, like `str::lines` gives it. `None` past the end.
-    fn line(&self, idx: usize) -> Option<Cow<'_, str>> {
+    fn line(&self, idx: usize) -> Option<String> {
         if idx >= self.lines {
             return None;
         }
         let level = ["INFO", "INFO", "INFO", "WARN", "ERROR"][idx % 5];
-        Some(Cow::Owned(format!(
+        Some(format!(
             "2026-12-23 {:02}:{:02}:{:02} {level:<5} request {idx} handled in {} ms",
             (idx / 3600) % 24,
             (idx / 60) % 60,
             idx % 60,
             (idx * 7) % 113
-        )))
+        ))
     }
 
     // The text never changes, so minus doesn't have to keep checking it for new data.
