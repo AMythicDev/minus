@@ -40,7 +40,8 @@ pub fn handle_event(
                 return;
             }
             p.data_source = source;
-            p.begin_rescan(None);
+            p.view = crate::ViewCursor::TOP;
+            p.begin_rescan();
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Exit) => {
@@ -53,25 +54,15 @@ pub fn handle_event(
             p.exit();
             is_exited.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        // The rows on screen are the old layout, which can't be scrolled
-        Command::UserInput(InputEvent::UpdateUpperMark(_)) if p.view_is_stale() => {}
-        // Moving by rows or lines keeps the view as a cursor, which needs no scan. With a sticky
-        // header the rows are those of the scan, so these fall back to the old way.
-        Command::UserInput(
-            ev @ (InputEvent::Scroll(_) | InputEvent::GoToLine(_) | InputEvent::GoToEnd),
-        ) if p.frozen_lines > 0 => {
-            let row = match ev {
-                InputEvent::Scroll(by) => p.upper_mark.saturating_add_signed(by),
-                InputEvent::GoToLine(line) => p.row_of_line(line).unwrap_or(usize::MAX - 1),
-                _ => usize::MAX - 1,
-            };
-            command_queue.push_back(Command::Io(IoCommand::SetUpperMark(row)));
+        Command::UserInput(InputEvent::Scroll(by)) => {
+            let (moved, at_end) = p.scroll_view(by);
+            if at_end {
+                p.run_hooks(Hook::EofReached);
+            }
+            command_queue.push_back(Command::Io(IoCommand::ScrollDraw(moved)));
         }
-        Command::UserInput(
-            ev @ (InputEvent::Scroll(_) | InputEvent::GoToLine(_) | InputEvent::GoToEnd),
-        ) => {
+        Command::UserInput(ev @ (InputEvent::GoToLine(_) | InputEvent::GoToEnd)) => {
             let at_end = match ev {
-                InputEvent::Scroll(by) => p.scroll_cursor(by),
                 InputEvent::GoToLine(line) => p.go_to_line(line),
                 _ => p.go_to_end(),
             };
@@ -79,9 +70,6 @@ pub fn handle_event(
                 p.run_hooks(Hook::EofReached);
             }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        }
-        Command::UserInput(InputEvent::UpdateUpperMark(um)) => {
-            command_queue.push_back(Command::Io(IoCommand::SetUpperMark(um)));
         }
         Command::UserInput(InputEvent::UpdateLeftMark(lm)) if !p.screen.line_wrapping => {
             let padding = if p.line_numbers.is_on() {
@@ -120,19 +108,18 @@ pub fn handle_event(
                 return;
             }
 
-            let (next_upper_mark, selection_y) = p.viewport().drag_scroll(usize::from(y));
-            let mut should_redraw = next_upper_mark != p.upper_mark;
-            p.upper_mark = next_upper_mark;
+            let (scroll, selection_y) = p.viewport().drag_scroll(usize::from(y));
+            let scrolled = scroll != 0 && p.scroll_view(scroll).0 != 0;
 
             #[allow(clippy::cast_possible_truncation)]
-            if let Some(selection) = p.selection_from_coordinates(x, selection_y as u16)
-                && p.selection != Some(selection)
-            {
-                p.selection = Some(selection);
-                should_redraw = true;
+            let selection = p
+                .selection_from_coordinates(x, selection_y as u16)
+                .filter(|selection| p.selection != Some(*selection));
+            if selection.is_some() {
+                p.selection = selection;
             }
 
-            if should_redraw {
+            if scrolled || selection.is_some() {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
         }
@@ -175,17 +162,15 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateTermArea(c, r)) => {
-            let anchor = p.capture_anchor();
             p.rows = r;
             p.cols = c;
-            p.begin_rescan(anchor);
+            p.begin_rescan();
             // Readjust the text wrapping for the new number of columns
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateLineNumber(l)) => {
-            let anchor = p.capture_anchor();
             p.line_numbers = l;
-            p.begin_rescan(anchor);
+            p.begin_rescan();
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Number(n)) => {
@@ -197,117 +182,34 @@ pub fn handle_event(
         Command::UserInput(InputEvent::Search(m)) => {
             p.search_mode = m;
             p.search_state.search_mode = m;
-            p.search_state.search_mark = 0;
             command_queue.push_back(Command::Io(IoCommand::FetchSearchQuery));
         }
         #[cfg(feature = "search")]
-        Command::UserInput(InputEvent::NextMatch | InputEvent::MoveToNextMatch(1))
-            if p.search_state.search_term.is_some() =>
-        {
-            // Move to next search match after the current upper_mark
-            let position_of_next_match =
-                search::next_nth_match(&p.search_state.search_idx, p.upper_mark, 1);
-            if let Some(pnm) = position_of_next_match {
-                p.search_state.search_mark = pnm;
-                let upper_mark = *p
-                    .search_state
-                    .search_idx
-                    .iter()
-                    .nth(p.search_state.search_mark)
-                    .unwrap();
-                command_queue.push_back(Command::Io(IoCommand::SetUpperMark(upper_mark)));
+        Command::UserInput(
+            ev @ (InputEvent::NextMatch
+            | InputEvent::MoveToNextMatch(_)
+            | InputEvent::PrevMatch
+            | InputEvent::MoveToPrevMatch(_)),
+        ) if p.search_state.search_term.is_some() => {
+            let (n, forward) = match ev {
+                InputEvent::MoveToNextMatch(n) => (n, true),
+                InputEvent::MoveToPrevMatch(n) => (n, false),
+                InputEvent::PrevMatch => (1, false),
+                _ => (1, true),
+            };
+            if let Some(at_end) = p.jump_to_nth_match(n, forward) {
+                if at_end {
+                    p.run_hooks(Hook::EofReached);
+                }
                 p.format_prompt();
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-            }
-        }
-        #[cfg(feature = "search")]
-        Command::UserInput(InputEvent::PrevMatch | InputEvent::MoveToPrevMatch(1))
-            if p.search_state.search_term.is_some() =>
-        {
-            // If no matches, return immediately
-            if p.search_state.search_idx.is_empty() {
-                return;
-            }
-            // Decrement the s_mark and get the preceding index
-            p.search_state.search_mark = p.search_state.search_mark.saturating_sub(1);
-            if let Some(y) = p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-            {
-                // If the index is less than or equal to the upper_mark, then set y to the new upper_mark
-                if *y < p.upper_mark {
-                    command_queue.push_back(Command::UserInput(InputEvent::UpdateUpperMark(*y)));
-                    p.format_prompt();
-                    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-                }
-            }
-        }
-        #[cfg(feature = "search")]
-        Command::UserInput(InputEvent::MoveToNextMatch(n))
-            if p.search_state.search_term.is_some() =>
-        {
-            // Move to next nth search match after the current upper_mark
-            let position_of_next_match =
-                search::next_nth_match(&p.search_state.search_idx, p.upper_mark, n);
-            if let Some(pnm) = position_of_next_match {
-                p.search_state.search_mark = pnm;
-                let mut upper_mark = *p
-                    .search_state
-                    .search_idx
-                    .iter()
-                    .nth(p.search_state.search_mark)
-                    .unwrap();
-
-                // Ensure there is enough text available after location corresponding to
-                // position_of_next_match so that we can display a pagefull of data. If not,
-                // reduce it so that a pagefull of text can be accommodated.
-                let max_upper = p.viewport().max_upper_mark();
-                while upper_mark > max_upper && p.search_state.search_mark > 0 {
-                    p.search_state.search_mark -= 1;
-                    upper_mark = *p
-                        .search_state
-                        .search_idx
-                        .iter()
-                        .nth(p.search_state.search_mark)
-                        .unwrap();
-                }
-                command_queue
-                    .push_back(Command::UserInput(InputEvent::UpdateUpperMark(upper_mark)));
-                p.format_prompt();
-                command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-            }
-        }
-        #[cfg(feature = "search")]
-        Command::UserInput(InputEvent::MoveToPrevMatch(n))
-            if p.search_state.search_term.is_some() =>
-        {
-            // If no matches, return immediately
-            if p.search_state.search_idx.is_empty() {
-                return;
-            }
-            // Decrement the s_mark and get the preceding index
-            p.search_state.search_mark = p.search_state.search_mark.saturating_sub(n);
-            if let Some(y) = p
-                .search_state
-                .search_idx
-                .iter()
-                .nth(p.search_state.search_mark)
-            {
-                // If the index is less than or equal to the upper_mark, then set y to the new upper_mark
-                if *y < p.upper_mark {
-                    command_queue.push_back(Command::Io(IoCommand::SetUpperMark(*y)));
-                    p.format_prompt();
-                    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-                }
             }
         }
 
         Command::UserInput(InputEvent::HorizontalScroll(val)) => {
-            let anchor = p.capture_anchor();
             p.screen.line_wrapping = val;
-            p.begin_rescan(anchor);
+            p.begin_rescan();
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
 
@@ -321,9 +223,8 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         Command::SetLineNumbers(ln) => {
-            let anchor = p.capture_anchor();
             p.line_numbers = ln;
-            p.begin_rescan(anchor);
+            p.begin_rescan();
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::SetFrozenLines(n) => {
@@ -346,9 +247,8 @@ pub fn handle_event(
             }
         }
         Command::LineWrapping(lw) => {
-            let anchor = p.capture_anchor();
             p.screen.line_wrapping = lw;
-            p.begin_rescan(anchor);
+            p.begin_rescan();
         }
         #[cfg(feature = "static_output")]
         Command::SetRunNoOverflow(val) => p.run_no_overflow = val,
@@ -366,19 +266,19 @@ pub fn handle_event(
             if sink.is_tty()
                 && let Ok(size) = crossterm::terminal::size()
             {
-                let anchor = p.capture_anchor();
                 p.cols = size.0 as usize;
                 p.rows = size.1 as usize;
-                p.begin_rescan(anchor);
+                p.begin_rescan();
             }
             *p.output_sink.lock() = sink;
         }
         Command::FollowOutput(follow_output)
         | Command::UserInput(InputEvent::FollowOutput(follow_output)) => {
             p.follow_output = follow_output;
-            command_queue.push_back(Command::UserInput(InputEvent::UpdateUpperMark(
-                p.screen.formatted_lines_count(),
-            )));
+            if follow_output {
+                p.go_to_end();
+                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+            }
             p.format_prompt();
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
@@ -409,15 +309,8 @@ pub fn handle_io_command(
         IoCommand::RedrawDisplay => {
             display::draw_full(&mut *out, p)?;
         }
-        IoCommand::SetUpperMark(_) if p.view_is_stale() => {}
-        IoCommand::SetUpperMark(mut um) => {
-            // An absolute row replaces the cursor
-            p.cursor = None;
-            display::draw_for_change(out, p, &mut um)?;
-            if p.is_at_eof(um) {
-                p.run_hooks(Hook::EofReached);
-            }
-            p.upper_mark = um;
+        IoCommand::ScrollDraw(moved) => {
+            display::draw_scroll(out, p, moved)?;
         }
         #[cfg(feature = "search")]
         IoCommand::FetchSearchQuery => {
@@ -467,8 +360,7 @@ fn apply_search_query(
     };
 
     // The scan moves the view to the first match, as soon as it finds one
-    let anchor = p.capture_anchor();
-    p.begin_search_rescan(anchor);
+    p.begin_search_rescan();
 }
 
 #[cfg(test)]
@@ -484,10 +376,7 @@ mod tests {
         super::handle_event(ev, p, command_queue, is_exited);
         p.finish_scan();
     }
-    use crate::{
-        PagerState, input::InputEvent, minus_core::CommandQueue, source::InMemorySource,
-        state::Selection,
-    };
+    use crate::{PagerState, input::InputEvent, minus_core::CommandQueue, source::InMemorySource};
     use std::fmt::Write;
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -563,7 +452,7 @@ mod tests {
         let mut ps = PagerState::new().unwrap();
         ps.data_source = Box::new(InMemorySource::from("original text\n"));
         ps.reformat_display();
-        ps.upper_mark = 0;
+        ps.set_mark(0);
 
         let ev = Command::UserInput(InputEvent::ShowHelp);
         let mut command_queue = CommandQueue::new_zero();
@@ -654,11 +543,8 @@ mod tests {
             s
         }));
         ps.reformat_display();
-        ps.upper_mark = 3;
-        ps.selection_anchor = Some(Selection {
-            absolute_row: 3,
-            col: 0,
-        });
+        ps.set_mark(3);
+        ps.selection_anchor = Some(ps.sel(3, 0));
         ps.selection = ps.selection_anchor;
         let mut command_queue = CommandQueue::new_zero();
 
@@ -669,14 +555,8 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
 
-        assert_eq!(ps.upper_mark, 2);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 2,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 2);
+        assert_eq!(ps.selection, Some(ps.sel(2, 0)));
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -692,11 +572,8 @@ mod tests {
             s
         }));
         ps.reformat_display();
-        ps.upper_mark = 3;
-        ps.selection_anchor = Some(Selection {
-            absolute_row: 3,
-            col: 0,
-        });
+        ps.set_mark(3);
+        ps.selection_anchor = Some(ps.sel(3, 0));
         ps.selection = ps.selection_anchor;
         let mut command_queue = CommandQueue::new_zero();
 
@@ -707,14 +584,8 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
 
-        assert_eq!(ps.upper_mark, 4);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 7,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 4);
+        assert_eq!(ps.selection, Some(ps.sel(7, 0)));
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -730,11 +601,8 @@ mod tests {
             s
         }));
         ps.reformat_display();
-        ps.upper_mark = 2;
-        ps.selection_anchor = Some(Selection {
-            absolute_row: 2,
-            col: 0,
-        });
+        ps.set_mark(2);
+        ps.selection_anchor = Some(ps.sel(2, 0));
         ps.selection = ps.selection_anchor;
         let mut command_queue = CommandQueue::new_zero();
 
@@ -745,14 +613,8 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
 
-        assert_eq!(ps.upper_mark, 2);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 5,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 2);
+        assert_eq!(ps.selection, Some(ps.sel(5, 0)));
         assert_eq!(
             command_queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -772,11 +634,8 @@ mod tests {
         ));
         ps.reformat_display();
         ps.frozen_lines = 2;
-        ps.upper_mark = 3;
-        ps.selection_anchor = Some(Selection {
-            absolute_row: 3,
-            col: 0,
-        });
+        ps.set_mark(3);
+        ps.selection_anchor = Some(ps.sel(3, 0));
         ps.selection = ps.selection_anchor;
         let mut queue = CommandQueue::new_zero();
         let send = |ps: &mut PagerState, queue: &mut CommandQueue, y| {
@@ -790,28 +649,16 @@ mod tests {
 
         // Moving inside the frozen header selects the header row without scrolling.
         send(&mut ps, &mut queue, 0);
-        assert_eq!(ps.upper_mark, 3);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 0,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 3);
+        assert_eq!(ps.selection, Some(ps.sel(0, 0)));
         assert_eq!(
             queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
         );
 
         send(&mut ps, &mut queue, 1);
-        assert_eq!(ps.upper_mark, 3);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 1,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 3);
+        assert_eq!(ps.selection, Some(ps.sel(1, 0)));
         assert_eq!(
             queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -819,14 +666,8 @@ mod tests {
 
         // The top content row scrolls up, clamped to the frozen header.
         send(&mut ps, &mut queue, 2);
-        assert_eq!(ps.upper_mark, 2);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 2,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 2);
+        assert_eq!(ps.selection, Some(ps.sel(2, 0)));
         assert_eq!(
             queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -834,14 +675,8 @@ mod tests {
 
         // The bottom content edge scrolls down and selects the last visible row.
         send(&mut ps, &mut queue, 4);
-        assert_eq!(ps.upper_mark, 3);
-        assert_eq!(
-            ps.selection,
-            Some(Selection {
-                absolute_row: 4,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.mark(), 3);
+        assert_eq!(ps.selection, Some(ps.sel(4, 0)));
         assert_eq!(
             queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawDisplay))
@@ -851,6 +686,8 @@ mod tests {
     #[test]
     #[cfg(feature = "search")]
     fn move_to_next_match_respects_frozen_layout() {
+        use crate::ViewCursor;
+
         let mut ps = PagerState::new().unwrap();
         ps.rows = 5;
         ps.data_source = Box::new((0..10).fold(
@@ -862,9 +699,11 @@ mod tests {
         ));
         ps.reformat_display();
         ps.frozen_lines = 2;
-        ps.upper_mark = 0;
         ps.search_state.search_term = Some(regex::Regex::new("line.*").unwrap());
-        ps.search_state.search_idx = [4, 9].into_iter().collect();
+        ps.search_state.search_idx = [4, 9]
+            .into_iter()
+            .map(|line| ViewCursor { line, row: 0 })
+            .collect();
         let mut queue = CommandQueue::new_zero();
 
         handle_event(
@@ -874,13 +713,18 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
 
-        // Match 9 is beyond max_upper_mark 8 for the frozen layout, so the previous
-        // match at row 4 is selected instead.
-        assert_eq!(ps.search_state.search_mark, 0);
-        assert!(matches!(
+        // Line 9 is beyond the last view of the frozen layout (2 content rows), so the page
+        // that ends the text is shown instead
+        assert_eq!(ps.view, ps.last_view());
+        assert_eq!(ps.view.line, 8);
+        assert_eq!(
+            ps.search_state.current_match,
+            Some(ViewCursor { line: 9, row: 0 })
+        );
+        assert_eq!(
             queue.pop_front(),
-            Some(Command::UserInput(InputEvent::UpdateUpperMark(4)))
-        ));
+            Some(Command::Io(IoCommand::RedrawDisplay))
+        );
         assert_eq!(
             queue.pop_front(),
             Some(Command::Io(IoCommand::RedrawPrompt))
@@ -891,10 +735,7 @@ mod tests {
     #[cfg(feature = "clipboard")]
     fn copy_selection_clears_selection_and_redraws() {
         let mut ps = PagerState::new().unwrap();
-        ps.selection = Some(Selection {
-            absolute_row: 0,
-            col: 0,
-        });
+        ps.selection = Some(ps.sel(0, 0));
         let mut command_queue = CommandQueue::new_zero();
 
         handle_event(
@@ -937,7 +778,7 @@ mod tests {
         );
         ps.finish_scan_with(&mut command_queue);
 
-        assert_eq!(ps.upper_mark, 2);
+        assert_eq!(ps.mark(), 2);
         assert!(command_queue.contains(&Command::Io(IoCommand::RedrawDisplay)));
     }
 
@@ -955,7 +796,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         command_queue = CommandQueue::new_zero();
-        ps.upper_mark = 1;
+        ps.set_mark(1);
 
         super::apply_search_query(
             FetchInputResult {
@@ -968,7 +809,7 @@ mod tests {
         ps.finish_scan_with(&mut command_queue);
 
         assert!(ps.search_state.search_idx.is_empty());
-        assert_eq!(ps.upper_mark, 1);
+        assert_eq!(ps.mark(), 1);
         assert!(command_queue.contains(&Command::SendMessage("Pattern not found".to_string())));
     }
 }

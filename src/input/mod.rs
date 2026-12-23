@@ -23,12 +23,12 @@
 //!
 //! let mut input_register = HashedEventRegister::default();
 //!
-//! input_register.add_key_events(&["down"], |_, ps| {
-//!     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(1))
+//! input_register.add_key_events(&["down"], |_, _| {
+//!     InputEvent::Scroll(1)
 //! });
 //!
-//! input_register.add_mouse_events(&["scroll:up"], |_, ps| {
-//!     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))
+//! input_register.add_mouse_events(&["scroll:up"], |_, _| {
+//!     InputEvent::Scroll(-5)
 //! });
 //!
 //! input_register.add_resize_event(|ev, _| {
@@ -117,8 +117,7 @@
 //!                     code: KeyCode::Char('j'),
 //!                     modifiers: KeyModifiers::NONE,
 //!                     ..
-//!                 }) => Some(InputEvent::UpdateUpperMark
-//!                       (ps.upper_mark.saturating_sub(1))),
+//!                 }) => Some(InputEvent::Scroll(-1)),
 //!                 _ => None
 //!         }
 //!     }
@@ -203,13 +202,10 @@ pub enum InputEvent {
     Exit,
     /// The terminal was resized. Contains the new number of rows.
     UpdateTermArea(usize, usize),
-    /// Sent by movement keys like `Up` `Down`, `PageUp`, `PageDown`, 'g', `G` etc.
-    /// Contains the new value for the upper mark.
-    UpdateUpperMark(usize),
     /// Scroll by this many display rows, up when negative.
     ///
-    /// Unlike [`UpdateUpperMark`](Self::UpdateUpperMark) this needs no knowledge of how many
-    /// rows the text has, so it works while minus is still scanning a huge text.
+    /// This needs no knowledge of how many rows the text has, so it works while minus is still
+    /// reading a huge text.
     Scroll(isize),
     /// Show the line with this number (counted from 0) at the top. Needs no scan.
     GoToLine(usize),
@@ -477,10 +473,7 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers: KeyModifiers::NONE,
                 ..
             }) if code == KeyCode::Up || code == KeyCode::Char('k') => {
-                let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-                Some(InputEvent::UpdateUpperMark(
-                    ps.upper_mark.saturating_sub(position),
-                ))
+                Some(InputEvent::Scroll(-count(ps)))
             }
 
             // Scroll down by one.
@@ -489,10 +482,7 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers: KeyModifiers::NONE,
                 ..
             }) if code == KeyCode::Down || code == KeyCode::Char('j') => {
-                let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-                Some(InputEvent::UpdateUpperMark(
-                    ps.upper_mark.saturating_add(position),
-                ))
+                Some(InputEvent::Scroll(count(ps)))
             }
 
             // Toggle output following
@@ -518,10 +508,7 @@ impl InputClassifier for DefaultInputClassifier {
                 if ps.message.is_some() {
                     Some(InputEvent::RestorePrompt)
                 } else {
-                    let position = ps.prefix_num.parse::<usize>().unwrap_or(1);
-                    Some(InputEvent::UpdateUpperMark(
-                        ps.upper_mark.saturating_add(position),
-                    ))
+                    Some(InputEvent::Scroll(count(ps)))
                 }
             }
 
@@ -531,10 +518,7 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers,
                 ..
             }) if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::NONE => {
-                let half_screen = ps.content_rows() / 2;
-                Some(InputEvent::UpdateUpperMark(
-                    ps.upper_mark.saturating_sub(half_screen),
-                ))
+                Some(InputEvent::Scroll(-rows(ps.content_rows() / 2)))
             }
             // Scroll down by half screen height.
             Event::Key(KeyEvent {
@@ -542,27 +526,24 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers,
                 ..
             }) if modifiers == KeyModifiers::CONTROL || modifiers == KeyModifiers::NONE => {
-                let half_screen = ps.content_rows() / 2;
-                Some(InputEvent::UpdateUpperMark(
-                    ps.upper_mark.saturating_add(half_screen),
-                ))
+                Some(InputEvent::Scroll(rows(ps.content_rows() / 2)))
             }
 
             // Mouse scroll up/down
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollUp,
                 ..
-            }) => Some(InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))),
+            }) => Some(InputEvent::Scroll(-5)),
             Event::Mouse(MouseEvent {
                 kind: MouseEventKind::ScrollDown,
                 ..
-            }) => Some(InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(5))),
+            }) => Some(InputEvent::Scroll(5)),
             // Go to top.
             Event::Key(KeyEvent {
                 code: KeyCode::Char('g'),
                 modifiers: KeyModifiers::NONE,
                 ..
-            }) => Some(InputEvent::UpdateUpperMark(0)),
+            }) => Some(InputEvent::GoToLine(0)),
             // Go to bottom.
             Event::Key(KeyEvent {
                 code: KeyCode::Char('g'),
@@ -579,17 +560,14 @@ impl InputClassifier for DefaultInputClassifier {
                 modifiers: KeyModifiers::NONE,
                 ..
             }) => {
-                let mut position = ps
-                    .prefix_num
-                    .parse::<usize>()
-                    .unwrap_or(usize::MAX)
-                    // Reduce 1 here, because line numbering starts from 1
-                    // while upper_mark starts from 0
-                    .saturating_sub(1);
-                if position == 0 {
-                    position = usize::MAX;
-                }
-                Some(InputEvent::UpdateUpperMark(position))
+                // Line numbering starts from 1 while lines are counted from 0
+                Some(
+                    ps.prefix_num
+                        .parse::<usize>()
+                        .map_or(InputEvent::GoToEnd, |n| {
+                            InputEvent::GoToLine(n.saturating_sub(1))
+                        }),
+                )
             }
 
             // Page Up/Down
@@ -597,16 +575,14 @@ impl InputClassifier for DefaultInputClassifier {
                 code: KeyCode::PageUp,
                 modifiers: KeyModifiers::NONE,
                 ..
-            }) => Some(InputEvent::UpdateUpperMark(
-                ps.upper_mark.saturating_sub(ps.content_rows()),
-            )),
+            }) => Some(InputEvent::Scroll(-rows(ps.content_rows()))),
             Event::Key(KeyEvent {
                 code: c,
                 modifiers: KeyModifiers::NONE,
                 ..
-            }) if c == KeyCode::PageDown || c == KeyCode::Char(' ') => Some(
-                InputEvent::UpdateUpperMark(ps.upper_mark.saturating_add(ps.content_rows())),
-            ),
+            }) if c == KeyCode::PageDown || c == KeyCode::Char(' ') => {
+                Some(InputEvent::Scroll(rows(ps.content_rows())))
+            }
 
             // Resize event from the terminal.
             Event::Resize(cols, rows) => {

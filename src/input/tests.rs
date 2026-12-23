@@ -10,7 +10,6 @@ use crossterm::event::{
 #[allow(clippy::too_many_lines)]
 fn test_kb_nav() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -194,7 +193,6 @@ fn test_kb_nav_content_rows_with_frozen_header() {
     ));
     pager.reformat_display();
     pager.frozen_lines = 2;
-    pager.upper_mark = 10;
     // rows - prompt - frozen = 10 - 1 - 2 = 7 content rows, half page = 3
     let key = |code, modifiers| {
         Event::Key(KeyEvent {
@@ -259,7 +257,6 @@ fn test_restore_prompt() {
 #[test]
 fn test_mouse_nav() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
     {
@@ -341,7 +338,6 @@ fn test_saturation() {
         });
         // PagerState for local use
         let mut pager = PagerState::new().unwrap();
-        pager.upper_mark = usize::MAX;
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
@@ -359,7 +355,6 @@ fn test_saturation() {
         });
         // PagerState for local use
         let mut pager = PagerState::new().unwrap();
-        pager.upper_mark = usize::MIN;
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
@@ -372,7 +367,6 @@ fn test_saturation() {
 #[test]
 fn test_misc_events() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -469,7 +463,6 @@ fn test_misc_events() {
 #[cfg(feature = "search")]
 fn test_search_bindings() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -569,9 +562,7 @@ fn test_help_key() {
 
     // Register-level help lists every key bound to a description
     let mut reg = HashedEventRegister::with_default_hasher();
-    reg.add_described_key_events(&["j", "down"], "scroll down", |_, _| {
-        InputEvent::UpdateUpperMark(1)
-    });
+    reg.add_described_key_events(&["j", "down"], "scroll down", |_, _| InputEvent::Scroll(1));
     let help = reg.format_help();
     assert!(help.contains("j, Down") || help.contains("Down, j"));
     assert!(help.contains("scroll down"));

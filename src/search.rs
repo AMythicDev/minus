@@ -51,8 +51,9 @@
 //! ```
 
 #![allow(unused_imports)]
-use crate::minus_core::utils::{LinesRowMap, display, term};
-use crate::screen::{RowLayout, Screen};
+use crate::cursor::ViewCursor;
+use crate::minus_core::utils::{display, term};
+use crate::screen::{RowLayout, Screen, rows_from};
 use crate::source::DataSource;
 use crate::{LineNumbers, PagerState};
 use crate::{error::MinusError, input::HashedEventRegister, minus_core::utils, screen};
@@ -143,22 +144,20 @@ pub struct SearchOpts<'a> {
 pub struct IncrementalSearchOpts<'a> {
     /// Current status of line numbering
     pub line_numbers: LineNumbers,
-    /// Value of [`PagerState::upper_mark`] before starting of search prompt
-    pub initial_upper_mark: usize,
+    /// Value of [`PagerState::view`] before starting of search prompt
+    pub initial_view: ViewCursor,
     /// Reference to [`PagerState::screen`]
     pub screen: &'a Screen,
     /// Reference to [`PagerState::data_source`]
     pub source: &'a dyn DataSource,
-    /// Cached map from logical lines to formatted rows.
-    pub lines_to_row_map: &'a LinesRowMap,
-    /// Value of [`PagerState::upper_mark`] before starting of search prompt
+    /// Value of [`PagerState::left_mark`] before starting of search prompt
     pub initial_left_mark: usize,
-    /// Value of [`PagerState::cols`]
-    cols: usize,
     /// Rows available to scrollable content: terminal rows minus the prompt and the frozen header
     content_rows: usize,
     /// Rows of the sticky header that stay on screen
     frozen_rows: usize,
+    /// The first and last views the pager can be at, which a match is brought into
+    views: (ViewCursor, ViewCursor),
     /// How the text of [`Self::screen`] is laid out into rows
     layout: RowLayout<'a>,
 }
@@ -167,64 +166,25 @@ impl<'a> From<&'a PagerState> for IncrementalSearchOpts<'a> {
     fn from(ps: &'a PagerState) -> Self {
         Self {
             line_numbers: ps.line_numbers,
-            initial_upper_mark: ps.upper_mark,
+            initial_view: ps.view,
             screen: &ps.screen,
             source: ps.data_source.as_ref(),
-            lines_to_row_map: &ps.lines_to_row_map,
             initial_left_mark: ps.left_mark,
-            cols: ps.cols,
             content_rows: ps.viewport().content_rows(),
             frozen_rows: ps.frozen_rows(),
-            layout: RowLayout::new(
-                ps.line_numbers,
-                ps.cols,
-                ps.screen.line_wrapping,
-                ps.screen.line_count,
-                ps.search_state.search_term.as_ref(),
-            ),
+            views: (ps.first_view(), ps.last_view()),
+            layout: ps.layout(),
         }
-    }
-}
-
-impl<'a> IncrementalSearchOpts<'a> {
-    /// The formatted display rows `range`. Rows that are cached are borrowed, the rest are
-    /// formatted from the source.
-    fn rows(&self, range: std::ops::Range<usize>) -> Vec<Cow<'a, str>> {
-        let screen: &'a Screen = self.screen;
-        let range = range.start..range.end.min(screen.row_count);
-        if range.clone().all(|row| screen.row(row).is_some()) {
-            return range
-                .filter_map(|row| screen.row(row).map(Cow::Borrowed))
-                .collect();
-        }
-        screen::format_row_range(
-            self.source,
-            &self.layout,
-            self.lines_to_row_map,
-            screen.row_count,
-            range,
-        )
-        .into_iter()
-        .map(Cow::Owned)
-        .collect()
     }
 }
 
 impl IncrementalSearchOpts<'_> {
-    const fn line_number_digits(&self) -> usize {
-        utils::digits(self.screen.line_count())
-    }
-
-    /// The first display row of line `line`
-    fn row_of_line(&self, line: usize) -> Option<usize> {
-        self.lines_to_row_map
-            .row_of_line(self.source, &self.layout, line)
-    }
-
-    /// The line that display row `row` belongs to
-    fn line_of_row(&self, row: usize) -> Option<usize> {
-        self.lines_to_row_map
-            .line_of_row(self.source, &self.layout, row)
+    /// `count` formatted rows from `from`, formatted from the source
+    fn rows(&self, from: ViewCursor, count: usize) -> Vec<String> {
+        rows_from(self.source, &self.layout, from, count)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect()
     }
 }
 
@@ -301,171 +261,59 @@ fn line_matches_query(line: &str, query: &Regex) -> bool {
     query.is_match(stripped.as_ref())
 }
 
-/// Adds the rows of one line to the preview
-///
-/// `next_row` is the display row the line starts at, if it is known from the line before. It is
-/// updated to where the next line starts. Lines that are skipped without being wrapped leave it
-/// unknown, and it is looked up when it is needed.
-#[allow(clippy::too_many_arguments)]
-fn preview_line<'a>(
-    iso: &IncrementalSearchOpts<'a>,
+/// The first row matching `query` at or after `from`, wrapping around to the start of the text
+fn first_match(
+    iso: &IncrementalSearchOpts<'_>,
+    layout: &RowLayout<'_>,
     query: &Regex,
-    line_idx: usize,
-    line: &str,
-    next_row: &mut Option<usize>,
-    visible_lines: &mut Vec<Cow<'a, str>>,
-    upper_mark: &mut Option<usize>,
-    wrapped: bool,
-) {
-    // Skip all lines that don't have any match
-    if upper_mark.is_none() && !line_matches_query(line, query) {
-        *next_row = None;
-        return;
-    }
-
-    let row_start = next_row.unwrap_or_else(|| iso.row_of_line(line_idx).unwrap_or(0));
-    let mut match_row_idx = None;
-    let formatted_rows = screen::format_line(
-        line,
-        iso.line_number_digits(),
-        line_idx,
-        iso.line_numbers,
-        iso.cols,
-        iso.screen.line_wrapping,
-    );
-
-    let mut formatted_rows = screen::format_search_rows(formatted_rows, Some(query))
-        .enumerate()
-        .map(|(i, (sfr, is_match))| {
-            if is_match {
-                if wrapped || row_start + i >= iso.initial_upper_mark {
-                    match_row_idx = Some(row_start + i);
-                }
-                Cow::Owned(sfr.to_string())
-            } else {
-                iso.screen
-                    .row(row_start + i)
-                    .map_or_else(|| Cow::Owned(sfr.to_string()), Cow::Borrowed)
+    from: ViewCursor,
+) -> Option<ViewCursor> {
+    let count = layout.line_count;
+    let start = from.line.min(count.saturating_sub(1));
+    let ranges = [start..count, 0..start];
+    for (part, range) in ranges.into_iter().enumerate() {
+        let first = range.start;
+        for (idx, line) in range.clone().zip(iso.source.lines(range)) {
+            // Skip all lines that don't have any match
+            if !line_matches_query(&line, query) {
+                continue;
             }
-        })
-        .collect::<Vec<Cow<str>>>();
-    *next_row = Some(row_start + formatted_rows.len());
-
-    if upper_mark.is_none() {
-        if match_row_idx.is_none() {
-            return;
+            let mut matches = BTreeSet::new();
+            layout.find_matches(&line, idx, &mut matches);
+            // Rows of the view's own line that are above it come last, in the wrap-around
+            let found = if part == 0 && idx == first {
+                matches.range(from..).next()
+            } else {
+                matches.first()
+            };
+            if let Some(&found) = found {
+                return Some(found);
+            }
         }
-        // A match inside the sticky header can't be scrolled to, the view starts right below it
-        let match_row_idx = match_row_idx.unwrap().max(iso.frozen_rows);
-        let skip_rows = match_row_idx
-            .saturating_sub(row_start)
-            .min(formatted_rows.len());
-        *upper_mark = Some(match_row_idx);
-        visible_lines.extend(formatted_rows.drain(skip_rows..));
-    } else {
-        visible_lines.append(&mut formatted_rows);
     }
-
-    if visible_lines.len() >= iso.content_rows {
-        visible_lines.truncate(iso.content_rows);
-    }
+    None
 }
 
-fn incremental_preview<'a>(
-    iso: &IncrementalSearchOpts<'a>,
-    query: &'a Regex,
-) -> Option<Vec<Cow<'a, str>>> {
+/// The rows of the page the search would jump to, if the query matches anything
+fn incremental_preview(iso: &IncrementalSearchOpts<'_>, query: &Regex) -> Option<Vec<String>> {
     if iso.content_rows == 0 {
         return None;
     }
-
-    let start_line_idx = iso.line_of_row(iso.initial_upper_mark)?.saturating_sub(1);
-
-    let mut visible_lines: Vec<Cow<str>> = Vec::with_capacity(iso.content_rows);
-    let mut upper_mark = None;
-
-    let mut next_row = None;
-    for (line_idx, line) in iso
-        .source
-        .lines(start_line_idx..iso.source.line_count())
-        .enumerate()
-        .map(|(i, line)| (start_line_idx + i, line))
-    {
-        preview_line(
-            iso,
-            query,
-            line_idx,
-            &line,
-            &mut next_row,
-            &mut visible_lines,
-            &mut upper_mark,
-            false,
-        );
-        if visible_lines.len() >= iso.content_rows {
-            break;
-        }
-    }
-
-    // visible_lines places the first search march as its first element. However if the match is
-    // near the EOF, it might not fill up completely and show blank lines on the display.
-    // We fix this by filling visible_lines by as many rows such that a pageful of data can be
-    // displayed.
-    if let Some(um) = upper_mark
-        && visible_lines.len() < iso.content_rows
-    {
-        let start = iso
-            .screen
-            .formatted_lines_count()
-            .saturating_sub(iso.content_rows);
-        let to_insert = um.saturating_sub(start);
-        let shift = visible_lines.len();
-
-        visible_lines.extend(iso.rows(start..start + to_insert));
-        visible_lines.rotate_left(shift);
-    }
-
-    if upper_mark.is_none() {
-        // The pass over the lines above the viewport starts at the very first row
-        let mut next_row = Some(0);
-        for (line_idx, line) in iso
-            .source
-            .lines(0..start_line_idx.min(iso.source.line_count()))
-            .enumerate()
-        {
-            preview_line(
-                iso,
-                query,
-                line_idx,
-                &line,
-                &mut next_row,
-                &mut visible_lines,
-                &mut upper_mark,
-                true,
-            );
-            if visible_lines.len() >= iso.content_rows {
-                break;
-            }
-        }
-    }
-
-    // A match inside the header is clamped to the first content row, which can leave the wrapped
-    // search pass with nothing after it. Show the following rows as they are.
-    // shortcut: only done with a header so the no-header preview stays as it was; those rows are
-    // not search-highlighted
-    if let Some(um) = upper_mark
-        && iso.frozen_rows > 0
-        && visible_lines.len() < iso.content_rows
-    {
-        let missing = iso.content_rows - visible_lines.len();
-        let next = um + visible_lines.len();
-        visible_lines.extend(iso.rows(next..next + missing));
-    }
-
-    if upper_mark.is_some() {
-        Some(visible_lines)
-    } else {
-        None
-    }
+    let layout = RowLayout {
+        search_term: Some(query),
+        ..iso.layout
+    };
+    let found = first_match(iso, &layout, query, iso.initial_view)?;
+    // A match inside the sticky header can't be scrolled to, and one near the end can only be
+    // shown with the page that ends the text
+    let (first, last) = iso.views;
+    let view = found.max(first).min(last);
+    Some(
+        rows_from(iso.source, &layout, view, iso.content_rows)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect(),
+    )
 }
 
 /// Runs the incremental search
@@ -490,7 +338,7 @@ where
     };
     let screen = iso.screen;
     let line_numbers = iso.line_numbers;
-    let initial_upper_mark = iso.initial_upper_mark;
+    let initial_view = iso.initial_view;
     let initial_left_mark = iso.initial_left_mark;
 
     // Check if we can continue forward with incremental search
@@ -502,15 +350,14 @@ where
     // started. Basically print it exactly how it looked before pressing `/` or `?`,
     let reset_screen = |out: &mut O, so: &SearchOpts<'_>| -> crate::Result {
         // The header followed by the page that was on screen
-        let rows: Vec<Cow<str>> = iso
-            .rows(0..iso.frozen_rows)
+        let rows: Vec<String> = iso
+            .rows(ViewCursor::TOP, iso.frozen_rows)
             .into_iter()
-            .chain(iso.rows(initial_upper_mark..initial_upper_mark + iso.content_rows))
+            .chain(iso.rows(initial_view, iso.content_rows))
             .collect();
         display::write_text_checked(
             out,
             &rows,
-            iso.frozen_rows,
             iso.frozen_rows,
             so.rows.into(),
             so.cols.into(),
@@ -538,15 +385,14 @@ where
     };
 
     // Draw the sticky header followed by the incrementally searched lines
-    let rows: Vec<Cow<str>> = iso
-        .rows(0..iso.frozen_rows)
+    let rows: Vec<String> = iso
+        .rows(ViewCursor::TOP, iso.frozen_rows)
         .into_iter()
         .chain(visible_lines)
         .collect();
     display::write_text_checked(
         out,
         &rows,
-        iso.frozen_rows,
         iso.frozen_rows,
         so.rows.into(),
         so.cols.into(),
@@ -943,51 +789,6 @@ impl fmt::Display for HighlightMatchesArgs<'_, '_> {
     }
 }
 
-/// Return a index of an element from `search_idx` that will contain a search match and
-/// will be after the `upper_mark`
-///
-/// `jump` denotes how many indexes to jump through. For example if `search_idx` is
-/// `[5, 17, 25, 34, 42]` and `upper_mark` is at 7 and `jump` is set to 1 then this will
-/// return `Some(1)` which is the index of 17. If `n `is set to 3 it will return
-/// `Some(3)` which is index of 34.
-///
-/// If `jump` causes the index to overflow the length of the `search_idx`, the function will set it
-/// to wrap to the start of `search_idx`. Also if `search_idx` is empty, this will simply return None.
-///
-/// Setting `jump` equal to 0 causes a slight change in behaviour: it will also return the index of
-/// element if that element is equal to the current upper mark. In the above example lets say that
-/// `upper_mark` is at 17 and `jump` is set to 0 then this will return `Some(1)` as the
-/// `upper_mark` and element at index  are equal i.e 17.
-#[must_use]
-pub(crate) fn next_nth_match(
-    search_idx: &BTreeSet<usize>,
-    upper_mark: usize,
-    jump: usize,
-) -> Option<usize> {
-    if search_idx.is_empty() {
-        return None;
-    }
-
-    // Find the index of the match that's exactly after the upper_mark.
-    // If there isn't one, wrap to the first match in the file.
-    let nearest_idx = search_idx.iter().position(|i| {
-        if jump == 0 {
-            *i >= upper_mark
-        } else {
-            *i > upper_mark
-        }
-    });
-
-    let start_idx = nearest_idx.unwrap_or(0);
-    let position_of_next_match = if jump == 0 {
-        start_idx
-    } else {
-        start_idx.saturating_add(jump - 1) % search_idx.len()
-    };
-
-    Some(position_of_next_match)
-}
-
 #[cfg(test)]
 mod tests {
     mod input_handling {
@@ -1301,21 +1102,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_next_match() {
-        // A sample index for mocking actual search index matches
-        let search_idx = std::collections::BTreeSet::from([2, 10, 15, 17, 50]);
-        let mut upper_mark = 0;
-        let mut search_mark;
-        for (i, v) in search_idx.iter().enumerate() {
-            search_mark = super::next_nth_match(&search_idx, upper_mark, 1);
-            assert_eq!(search_mark, Some(i));
-            let next_upper_mark = *search_idx.iter().nth(search_mark.unwrap()).unwrap();
-            assert_eq!(next_upper_mark, *v);
-            upper_mark = next_upper_mark;
-        }
-    }
-
     #[allow(clippy::trivial_regex)]
     mod highlighting {
         use crate::search::{INVERT, NORMAL, highlight_matches_args};
@@ -1461,7 +1247,7 @@ eros.",
                 (0..20).fold(String::new(), |t, i| t + &format!("line{i:02}\n")),
             ));
             ps.reformat_display();
-            ps.upper_mark = initial_upper_mark;
+            ps.set_mark(initial_upper_mark);
 
             let mut so = SearchOpts::from(&ps);
             so.compiled_regex = Some(Regex::new(query).unwrap());

@@ -13,34 +13,41 @@ use crate::{
     LineNumbers, PagerState,
     error::MinusError,
     minus_core,
-    viewport::{ScrollAction, ScrollDir, Viewport},
+    viewport::{ScrollAction, ScrollDir},
 };
 
-/// Handles drawing of screen based on movement
+/// Handles drawing of the screen after the view scrolled by `moved` rows (negative is up)
 ///
 /// Refreshing the entire terminal can be costly, especially on high resolution displays and this cost can turns out to be
 /// very high if that redrawing is required on every movement of the pager, even for small changes.
-/// This function calculates what part of screen needs to be redrawed on scrolling up/down and based on that, it redraws
-/// only that part of the terminal.
-pub fn draw_for_change(
+/// For a small scroll this has the terminal scroll its own contents and draws only the rows that
+/// came into view.
+pub fn draw_scroll(
     out: &mut impl Write,
     ps: &mut PagerState,
-    new_upper_mark: &mut usize,
+    moved: isize,
 ) -> Result<(), MinusError> {
-    let plan = ps.viewport().plan_scroll(*new_upper_mark);
-    *new_upper_mark = plan.mark;
-
-    let (dir, by, (start, end)) = match plan.action {
+    let (dir, by) = match ps.viewport().scroll_action(moved) {
         ScrollAction::Unchanged => return Ok(()),
-        // With a sticky header the scroll region excludes the frozen lines, which makes the
-        // partial scroll optimization incorrect. A full redraw renders the frozen header
-        // followed by the scrolled content.
-        ScrollAction::Redraw => {
-            ps.upper_mark = plan.mark;
-            return draw_full(out, ps);
-        }
-        ScrollAction::Scroll { dir, by, draw } => (dir, by, draw),
+        ScrollAction::Redraw => return draw_full(out, ps),
+        ScrollAction::Scroll { dir, by } => (dir, by),
     };
+    let view = ps.settle_view();
+    let content = ps.content_rows();
+
+    // The rows that came in: the last `by` of the page when scrolling down, else the first
+    let from = match dir {
+        ScrollDir::Down => {
+            view.forward(
+                ps.data_source.as_ref(),
+                &ps.layout(),
+                content.saturating_sub(by),
+            )
+            .0
+        }
+        ScrollDir::Up => view,
+    };
+    let rows = ps.render_rows(from, by);
 
     match dir {
         ScrollDir::Down => {
@@ -61,10 +68,7 @@ pub fn draw_for_change(
         }
     }
 
-    let lines = ps.render_rows_for_display(start, end);
-    write_raw_lines(out, &lines, Some("\r"))?;
-
-    ps.upper_mark = plan.mark;
+    write_raw_lines(out, &rows, Some("\r"))?;
 
     if ps.show_prompt {
         super::display::write_prompt(out, &ps.displayed_prompt, ps.rows.try_into().unwrap())?;
@@ -114,21 +118,14 @@ pub fn draw_full(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusE
 /// If you want to write directly to a file without this preassumption, then use the [`write_lines`]
 /// function.
 ///
-/// Draws (at most) `rows -1` lines, where the first line to display is
-/// [`PagerState::upper_mark`]. This function will always try to display as much lines as
-/// possible within `rows -1`.
-///
-/// It always skips one row at the bottom as a site for the prompt or any message that may be sent.
-///
-/// This function ensures that upper mark never exceeds a value such that adding upper mark and available rows exceeds
-/// the number of lines of text data. This rule is disobeyed in only one special case which is if number of lines of
-/// text is less than available rows. In this situation, upper mark is always 0.
+/// `lines` is the sticky header, `frozen` rows long, followed by the rows of the page. At most
+/// `rows - 1` of them are drawn, as one row at the bottom is the site for the prompt or any
+/// message that may be sent.
 #[allow(clippy::too_many_arguments)]
 pub fn write_text_checked<L: Display + AsRef<str>>(
     out: &mut impl Write,
     lines: &[L],
     frozen: usize,
-    upper_mark: usize,
     rows: usize,
     cols: usize,
     line_wrapping: bool,
@@ -136,21 +133,14 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
     line_numbers: LineNumbers,
     total_line_count: usize,
 ) -> Result<(), MinusError> {
-    let vp = Viewport {
-        rows,
-        frozen: frozen.min(lines.len()),
-        row_count: lines.len(),
-        upper_mark,
-    };
-    let upper_mark = vp.clamp(upper_mark);
-    let lower_mark = upper_mark
-        .saturating_add(vp.content_rows())
-        .min(vp.row_count);
+    let writable = rows.saturating_sub(1);
+    let frozen = frozen.min(lines.len()).min(writable);
+    let lines = &lines[..lines.len().min(writable)];
 
     term::move_cursor(out, 0, 0, false)?;
     term::clear_entire_screen(out, false)?;
 
-    for display_lines in [&lines[..vp.frozen], &lines[upper_mark..lower_mark]] {
+    for display_lines in [&lines[..frozen], &lines[frozen..]] {
         write_lines(
             out,
             display_lines,
@@ -165,28 +155,10 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
 }
 
 pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
-    if ps.cursor.is_some() && ps.frozen_lines == 0 {
-        // Straight from the source: no scan, so no wait for one
-        let cursor = ps.settle_cursor();
-        let rows = ps.render_rows_from_cursor(cursor);
-        return write_raw_lines(out, &rows, Some("\r"));
-    }
-
-    let vp = ps.viewport();
-
-    // Clamp the upper mark into the scrollable content region
-    ps.upper_mark = vp.clamp(ps.upper_mark);
-
-    let lower_mark = ps
-        .upper_mark
-        .saturating_add(vp.content_rows())
-        .min(vp.row_count);
-
-    let header_lines = ps.render_rows_for_display(0, vp.frozen);
-    write_raw_lines(out, &header_lines, Some("\r"))?;
-
-    let content_lines = ps.render_rows_for_display(ps.upper_mark, lower_mark);
-    write_raw_lines(out, &content_lines, Some("\r"))
+    ps.settle_view();
+    let (header, content) = ps.render_screen();
+    write_raw_lines(out, &header, Some("\r"))?;
+    write_raw_lines(out, &content, Some("\r"))
 }
 
 pub fn write_lines<L: Display + AsRef<str>>(

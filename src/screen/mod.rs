@@ -11,10 +11,7 @@ use std::{borrow::Cow, fmt};
 use crate::search;
 
 mod window;
-pub use window::WindowCache;
-#[cfg(test)]
-pub(crate) use window::scan_lines;
-pub(crate) use window::{RowLayout, ScanStats, format_row_range, rows_from, scan_range};
+pub(crate) use window::{RowLayout, ScanStats, rows_from, scan_range};
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS
@@ -106,18 +103,11 @@ impl fmt::Display for SearchFormattedRow<'_, '_> {
 /// behind the scenes
 #[derive(Clone, Debug)]
 pub struct Screen {
-    /// Formatted rows around the viewport. The text itself lives in the data source and the
-    /// rest of the rows are formatted when they are scrolled to.
-    pub(crate) window: WindowCache,
-    /// Formatted rows of the sticky header, cached apart so scrolling doesn't evict them
-    pub(crate) header: WindowCache,
-    /// Total number of display rows, from the last scan
-    pub(crate) row_count: usize,
+    /// Number of lines the source had when it was last scanned
     pub(crate) line_count: usize,
+    /// Length of the longest line seen by the scan, which grows while it runs
     pub(crate) max_line_length: usize,
-    /// Number of rows the last line occupies when it is not terminated by a newline, else 0
-    pub(crate) unterminated: usize,
-    /// Raw content of the source's last line as of the last formatting, when that line was
+    /// Raw content of the source's last line as of the last scan, when that line was
     /// unterminated. The diff check compares this against the source to detect appends that
     /// merge into the open tail without a line-count change.
     pub(crate) tail_line: Option<String>,
@@ -128,18 +118,6 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// Get the actual number of physical rows that the text that will actually occupy on the
-    /// terminal
-    #[must_use]
-    pub const fn formatted_lines_count(&self) -> usize {
-        self.row_count
-    }
-
-    /// The formatted row at display row `row`, if it is currently cached
-    pub(crate) fn row(&self, row: usize) -> Option<&str> {
-        self.window.row(row).or_else(|| self.header.row(row))
-    }
-
     /// Get the number of [`Lines`](std::str::Lines) in the text.
     #[must_use]
     pub const fn line_count(&self) -> usize {
@@ -157,12 +135,8 @@ impl Default for Screen {
     fn default() -> Self {
         Self {
             line_wrapping: true,
-            window: WindowCache::default(),
-            header: WindowCache::default(),
-            row_count: 0,
             line_count: 0,
             max_line_length: 0,
-            unterminated: 0,
             tail_line: None,
         }
     }

@@ -208,7 +208,6 @@ fn lines_sees_growth_and_survives_truncation() {
 fn a_scan_gives_the_same_result_for_a_file_and_for_memory() {
     use crate::{LineNumbers, source::InMemorySource, state::PagerState};
 
-    // More lines than one checkpoint stride, so lookups cross checkpoints too
     let text = random_text(3_000);
     let file = TempFile::new(text.as_bytes());
     let from_file = file.source();
@@ -220,12 +219,15 @@ fn a_scan_gives_the_same_result_for_a_file_and_for_memory() {
         ps.line_numbers = line_numbers;
         ps.data_source = source;
         ps.reformat_display();
+        let from = crate::ViewCursor {
+            line: 2_500,
+            row: 0,
+        };
         (
-            ps.screen.row_count,
             ps.screen.max_line_length,
             ps.all_rows(),
-            ps.row_of_line(2_500),
-            ps.line_of_row(ps.screen.row_count / 2),
+            ps.mark_of(from),
+            ps.render_rows(from, 50),
         )
     };
     for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
@@ -368,7 +370,7 @@ fn pager_state_follows_a_growing_file() {
 
     ps.reformat_display();
     assert_eq!(ps.all_rows(), ["one", "two", "thr"]);
-    assert_eq!(ps.screen.unterminated, 1);
+    assert!(ps.screen.tail_line.is_some());
 
     // The open last line is completed and a line follows it
     file.append(b"ee\nfour\n");
@@ -377,7 +379,7 @@ fn pager_state_follows_a_growing_file() {
     ps.refresh_from_source();
     ps.finish_scan();
     assert_eq!(ps.all_rows(), ["one", "two", "three", "four"]);
-    assert_eq!(ps.screen.unterminated, 0);
+    assert!(ps.screen.tail_line.is_none());
     assert!(!ps.source_changed(ps.data_source.as_ref()));
 }
 

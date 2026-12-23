@@ -134,8 +134,7 @@ mod tests {
     use super::ViewCursor;
     use crate::{
         LineNumbers,
-        minus_core::utils::LinesRowMap,
-        screen::{RowLayout, ScanStats, format_row_range, rows_from, scan_lines},
+        screen::{RowLayout, rows_from},
         source::{DataSource, InMemorySource},
     };
 
@@ -162,17 +161,9 @@ mod tests {
 
     /// Every row of the text, and the cursor of each of them
     fn dense(source: &dyn DataSource, layout: &RowLayout<'_>) -> (Vec<String>, Vec<ViewCursor>) {
-        let mut map = LinesRowMap::new();
-        let mut stats = ScanStats::default();
-        scan_lines(source, layout, 0, 0, &mut map, &mut stats);
-        let rows = format_row_range(source, layout, &map, stats.row_count, 0..stats.row_count);
-        let cursors = (0..layout.line_count)
-            .flat_map(|line| {
-                let span = layout.row_span(&source.line(line).unwrap(), line);
-                (0..span).map(move |row| ViewCursor { line, row })
-            })
-            .collect();
-        (rows, cursors)
+        let all = rows_from(source, layout, ViewCursor::TOP, usize::MAX);
+        let cursors = all.iter().map(|(at, _)| *at).collect();
+        (all.into_iter().map(|(_, row)| row).collect(), cursors)
     }
 
     #[test]
@@ -208,7 +199,11 @@ mod tests {
             for (at, &cursor) in cursors.iter().enumerate() {
                 for count in [0, 1, 4, 1000] {
                     let want = &rows[at..(at + count).min(rows.len())];
-                    assert_eq!(rows_from(&source, &layout, cursor, count), want);
+                    let got: Vec<String> = rows_from(&source, &layout, cursor, count)
+                        .into_iter()
+                        .map(|(_, row)| row)
+                        .collect();
+                    assert_eq!(got, want);
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 #[cfg(feature = "search")]
-use crate::search::{SearchMode, SearchOpts, next_nth_match};
+use crate::search::{SearchMode, SearchOpts};
 
 use crate::{
     LineNumbers, OutputSink,
@@ -12,12 +12,9 @@ use crate::{
     input::{self, HashedEventRegister},
     minus_core::{
         self, CommandQueue,
-        utils::{
-            LinesRowMap,
-            display::{self},
-        },
+        utils::display::{self},
     },
-    screen::{self, RowLayout, ScanStats, Screen, format_row_range, scan_range},
+    screen::{self, RowLayout, ScanStats, Screen, rows_from, scan_range},
     source::{DataSource, InMemorySource},
     viewport::Viewport,
 };
@@ -25,9 +22,11 @@ use crossterm::terminal;
 use parking_lot::Mutex;
 #[cfg(feature = "search")]
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::{
     borrow::Cow,
     collections::hash_map::RandomState,
+    ops::Range,
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
@@ -37,7 +36,6 @@ use crate::minus_core::{
     ev_handler::handle_event,
 };
 use crossbeam_channel::Receiver;
-use std::fmt::Write as _;
 
 #[cfg(feature = "search")]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
@@ -50,12 +48,11 @@ pub struct SearchState {
     pub search_mode: SearchMode,
     /// Stores the most recent search term
     pub(crate) search_term: Option<regex::Regex>,
-    /// Lines where searches have a match
-    /// In order to avoid duplicate entries of lines, we keep it in a [`BTreeSet`]
-    pub(crate) search_idx: BTreeSet<usize>,
-    /// Index of search item currently in focus
-    /// It should be 0 even when no search is in action
-    pub(crate) search_mark: usize,
+    /// The rows where the search term matches, as far as the scan has got. Each is the
+    /// position the view has to be at to show that row at the top.
+    pub(crate) search_idx: BTreeSet<ViewCursor>,
+    /// The match the view last jumped to
+    pub(crate) current_match: Option<ViewCursor>,
     /// Function to run before running an incremental search.
     ///
     /// If the function returns a `false`, the incremental search is cancelled.
@@ -80,58 +77,83 @@ impl Default for SearchState {
             search_mode: SearchMode::Unknown,
             search_term: None,
             search_idx: BTreeSet::new(),
-            search_mark: 0,
+            current_match: None,
             incremental_search_condition,
         }
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// One end of a mouse selection: a row of the text and a column in it
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Selection {
-    pub absolute_row: usize,
+    pub cursor: ViewCursor,
     pub col: usize,
 }
 
 /// Lines scanned between two checks of the clock
 const SCAN_CHUNK: usize = 512;
-/// How long one slice of a rescan may take, so keys are handled in between
+/// How long one slice of a scan may take, so keys are handled in between
 pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
-/// Least time between two redraws while a rescan runs
+/// Least time between two redraws of the prompt while a scan runs
 const SCAN_REDRAW: Duration = Duration::from_millis(100);
 
-/// The layout being built while the view still shows the old one
-struct Building {
-    map: LinesRowMap,
-    stats: ScanStats,
-}
-
-/// A rescan of the data source that runs in slices
+/// A pass over the source that runs in slices
 ///
-/// Only the lines `next_line..end_line` are left to scan. A full job re-lays out the whole
-/// text; an append job (`full == false`) only adds what the source grew by.
+/// It learns what only a look at the whole text can tell (the longest line, the rows matching
+/// a search) and nothing the screen needs to be drawn, so the view never waits for it. A full
+/// job starts at the view's line and then wraps around to the lines before it, so a search
+/// finds the match after the view first.
 pub(crate) struct ScanJob {
     next_line: usize,
-    next_row: usize,
+    /// End of the part being scanned
     end_line: usize,
-    /// Display row the last scanned line starts at
-    last_line_row: usize,
+    /// The part to scan when this one is done
+    then: Option<Range<usize>>,
+    /// The number of lines the job is laid out for, which sets the width of the line numbers
+    line_count: usize,
+    /// Whether it re-reads the whole text, as opposed to what the source grew by
     full: bool,
-    /// The line the view is pinned to. Until the scan has passed it the old layout stays on
-    /// screen, since the row it ends up at is not known yet.
-    anchor: Option<usize>,
-    building: Option<Building>,
     /// Move to the first match at or after the view as soon as one is found
     #[cfg(feature = "search")]
     jump: bool,
+    /// Whether it is scanning the part before the view
+    #[cfg(feature = "search")]
+    wrapped: bool,
     last_redraw: Instant,
 }
 
 impl ScanJob {
-    /// Percent of the lines scanned
-    fn percent(&self) -> usize {
-        (self.next_line * 100)
-            .checked_div(self.end_line)
-            .unwrap_or(100)
+    fn new(range: Range<usize>, then: Option<Range<usize>>, line_count: usize, full: bool) -> Self {
+        Self {
+            next_line: range.start,
+            end_line: range.end,
+            then,
+            line_count,
+            full,
+            #[cfg(feature = "search")]
+            jump: false,
+            #[cfg(feature = "search")]
+            wrapped: false,
+            last_redraw: Instant::now(),
+        }
+    }
+
+    /// Move on to the next part once the current one is scanned
+    const fn advance(&mut self) {
+        if self.next_line >= self.end_line
+            && let Some(part) = self.then.take()
+        {
+            self.next_line = part.start;
+            self.end_line = part.end;
+            #[cfg(feature = "search")]
+            {
+                self.wrapped = true;
+            }
+        }
+    }
+
+    const fn is_done(&self) -> bool {
+        self.next_line >= self.end_line && self.then.is_none()
     }
 }
 
@@ -146,7 +168,7 @@ impl ScanJob {
 /// trait.
 pub(crate) struct HelpState {
     pub(crate) screen: Screen,
-    pub(crate) upper_mark: usize,
+    pub(crate) view: ViewCursor,
     pub(crate) left_mark: usize,
     pub(crate) prompt: String,
     pub(crate) follow_output: bool,
@@ -163,16 +185,15 @@ pub struct PagerState {
     /// The first element contains the actual message, while the second element tells
     /// whether the message has changed since the last display.
     pub message: Option<String>,
-    /// The upper bound of scrolling.
+    /// Where the view is: the first row on screen is row `view.row` of line `view.line`
+    /// (both counted from 0), right below the sticky header if there is one.
     ///
-    /// This is useful for keeping track of the range of lines which are currently being displayed on
-    /// the terminal.
-    /// When `rows - 1` is added to the `upper_mark`, it gives the lower bound of scroll.
-    ///
-    /// For example if there are 10 rows is a terminal and the data to display has 50 lines in it
-    /// If the `upper_mark` is 15, then the first row of the terminal is the 16th line of the data
-    /// and last row is the 24th line of the data.
-    pub upper_mark: usize,
+    /// It is a line and not a display row, because the display row of a line depends on how
+    /// every line before it wraps and is only known after reading them all. A line is known
+    /// at once. Move it with [`InputEvent::Scroll`](crate::input::InputEvent::Scroll),
+    /// [`GoToLine`](crate::input::InputEvent::GoToLine) and
+    /// [`GoToEnd`](crate::input::InputEvent::GoToEnd).
+    pub view: ViewCursor,
     /// The left mark of scrolling
     ///
     /// When this is `> 0`, this amount of text will be truncated from the left side
@@ -230,14 +251,7 @@ pub struct PagerState {
     /// Do we want to page if there is no overflow
     #[cfg(feature = "static_output")]
     pub(crate) run_no_overflow: bool,
-    pub(crate) lines_to_row_map: LinesRowMap,
-    /// Where the view is as a line and a row inside it, once a cursor movement has set it.
-    /// While it is set it, and not `upper_mark`, decides what is drawn: it needs no scan.
-    pub(crate) cursor: Option<ViewCursor>,
-    /// Whether `upper_mark` still tells the display row of `cursor`. It can't until the scan
-    /// has reached the cursor's line.
-    pub(crate) mark_known: bool,
-    /// The rescan in progress, if any
+    /// The scan in progress, if any
     pub(crate) scan_job: Option<ScanJob>,
     /// Value for follow mode.
     /// See [`follow_output`](crate::pager::Pager::follow_output) for more info on follow mode.
@@ -283,7 +297,7 @@ impl PagerState {
 
         let mut state = Self {
             line_numbers: LineNumbers::Disabled,
-            upper_mark: 0,
+            view: ViewCursor::TOP,
             prompt,
             running: &minus_core::RUNMODE,
             left_mark: 0,
@@ -307,10 +321,7 @@ impl PagerState {
             cols,
             rows,
             prefix_num: String::new(),
-            lines_to_row_map: LinesRowMap::new(),
             scan_job: None,
-            cursor: None,
-            mark_known: true,
             follow_output: false,
             selection_anchor: None,
             help_state: None,
@@ -358,266 +369,137 @@ impl PagerState {
         Ok(ps)
     }
 
-    /// Scan the source from scratch and drop every cached row, then wait for it to finish
+    /// Scan the whole source and wait for it
     ///
-    /// Call this whenever something changes how the whole text is laid out: the terminal size,
-    /// line numbers, wrapping, the search term or the data source itself. The dynamic event
-    /// loop uses [`begin_rescan`](Self::begin_rescan) instead so the pager stays responsive.
+    /// Call this whenever something changes how the text is laid out: the terminal size, line
+    /// numbers, wrapping, the search term or the data source itself. The dynamic event loop
+    /// uses [`begin_rescan`](Self::begin_rescan) instead so the pager stays responsive.
     pub(crate) fn reformat_display(&mut self) {
-        self.begin_rescan(None);
+        self.begin_rescan();
         self.finish_scan();
     }
 
-    /// Run the rescan in progress to its end
+    /// Run the scan in progress to its end
     pub(crate) fn finish_scan(&mut self) {
         self.finish_scan_with(&mut CommandQueue::new_zero());
     }
 
-    /// Run the rescan in progress to its end, queueing what it asks for
+    /// Run the scan in progress to its end, queueing what it asks for
     pub(crate) fn finish_scan_with(&mut self, command_queue: &mut CommandQueue) {
         while self.scan_job.is_some() {
             self.step_scan(None, command_queue);
         }
     }
 
-    /// The line the view is at, to pin it across a change of the layout
+    /// Whether anything needs the whole text to be read
     ///
-    /// Call this before changing anything that changes the layout, as it reads the old one.
-    pub(crate) fn capture_anchor(&self) -> Option<usize> {
-        match &self.scan_job {
-            Some(job) if job.building.is_some() => job.anchor,
-            _ => self.line_of_row(self.upper_mark),
+    /// With wrapping on and no search term nothing does: every row is drawn straight from the
+    /// source, so there is no scan at all.
+    const fn needs_scan(&self) -> bool {
+        #[cfg(feature = "search")]
+        if self.search_state.search_term.is_some() {
+            return true;
         }
+        !self.screen.line_wrapping
     }
 
-    /// Start scanning the source from scratch, keeping the view at line `anchor`
-    ///
-    /// Nothing is scanned yet: [`step_scan`](Self::step_scan) does the work in slices. Until
-    /// the scan reaches the anchor line the old rows stay on screen.
-    pub(crate) fn begin_rescan(&mut self, anchor: Option<usize>) {
-        let end_line = self.data_source.line_count();
-        // The cursor keeps its line through any change of layout, so it needs no pinned view
-        let anchor = anchor.filter(|_| self.cursor.is_none());
-        self.mark_known &= self.cursor.is_none();
-        let anchor = anchor
-            .or_else(|| self.scan_job.as_ref().and_then(|job| job.anchor))
-            .map(|line| line.min(end_line.saturating_sub(1)))
-            .filter(|&line| line > 0);
-
-        let mut job = ScanJob {
-            next_line: 0,
-            next_row: 0,
-            end_line,
-            last_line_row: 0,
-            full: true,
-            anchor,
-            building: None,
-            #[cfg(feature = "search")]
-            jump: false,
-            last_redraw: Instant::now(),
-        };
-        if anchor.is_some() {
-            job.building = Some(Building {
-                map: LinesRowMap::new(),
-                stats: ScanStats::default(),
-            });
+    /// Remember the end of the source as it is now, to see later what changed
+    fn snapshot_source(&mut self) {
+        let count = self.data_source.line_count();
+        self.screen.line_count = count;
+        let open = count > 0 && !self.data_source.last_line_terminated();
+        self.screen.tail_line = if open {
+            self.data_source.line(count - 1).map(Cow::into_owned)
         } else {
-            self.reset_layout(end_line);
+            None
+        };
+    }
+
+    /// Start scanning the source from scratch
+    ///
+    /// Nothing is scanned yet: [`step_scan`](Self::step_scan) does the work in slices. The
+    /// view doesn't move, as it doesn't depend on the scan.
+    pub(crate) fn begin_rescan(&mut self) {
+        self.snapshot_source();
+        self.screen.max_line_length = 0;
+        #[cfg(feature = "search")]
+        {
+            self.search_state.search_idx.clear();
+            self.search_state.current_match = None;
         }
-        self.scan_job = Some(job);
+        let count = self.screen.line_count;
+        self.scan_job = None;
+        if self.needs_scan() && count > 0 {
+            // Start at the view's line, so what is after it is found first
+            let start = self.view.line.min(count - 1);
+            self.scan_job = Some(ScanJob::new(
+                start..count,
+                (start > 0).then_some(0..start),
+                count,
+                true,
+            ));
+        }
         self.format_prompt();
     }
 
     /// Like [`begin_rescan`](Self::begin_rescan), and move to the first match of the search
     /// term at or after the view once it is found
     #[cfg(feature = "search")]
-    pub(crate) fn begin_search_rescan(&mut self, anchor: Option<usize>) {
-        self.begin_rescan(anchor);
+    pub(crate) fn begin_search_rescan(&mut self) {
+        self.begin_rescan();
         if let Some(job) = &mut self.scan_job {
             job.jump = true;
         }
     }
 
-    /// Forget the layout so a scan can fill it again
-    fn reset_layout(&mut self, line_count: usize) {
-        self.screen.line_count = line_count;
-        self.screen.row_count = 0;
-        self.screen.max_line_length = 0;
-        self.lines_to_row_map = LinesRowMap::new();
-        #[cfg(feature = "search")]
-        self.search_state.search_idx.clear();
-        self.screen.window.invalidate();
-        self.screen.header.invalidate();
-    }
-
-    /// The layout of what is read live from the source, for the cursor
-    fn cursor_layout(&self) -> RowLayout<'_> {
-        RowLayout::new(
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            self.data_source.line_count(),
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        )
-    }
-
-    /// Where the view is: the cursor, or the one `upper_mark` stands for
-    pub(crate) fn cursor_now(&self) -> ViewCursor {
-        if let Some(cursor) = self.cursor {
-            return cursor;
-        }
-        self.line_of_row(self.upper_mark)
-            .and_then(|line| Some((line, self.row_of_line(line)?)))
-            .map_or(ViewCursor::TOP, |(line, first)| ViewCursor {
-                line,
-                row: self.upper_mark.saturating_sub(first),
-            })
-    }
-
-    /// The last cursor position that still fills the screen
-    fn cursor_end(&self) -> ViewCursor {
-        ViewCursor::end(
-            self.data_source.as_ref(),
-            &self.cursor_layout(),
-            self.content_rows(),
-        )
-    }
-
-    /// Keep the cursor on a row that exists, as the text or the terminal may have changed
-    pub(crate) fn settle_cursor(&mut self) -> ViewCursor {
-        let layout = self.cursor_layout();
-        let mut cursor = self.cursor_now().min(self.cursor_end());
-        let text = self.data_source.line(cursor.line).unwrap_or_default();
-        cursor.row = cursor
-            .row
-            .min(layout.row_span(&text, cursor.line).saturating_sub(1));
-        self.cursor = Some(cursor);
-        cursor
-    }
-
-    /// Put the view at `cursor`, and work out `upper_mark` if the scan has got there
-    fn place_cursor(&mut self, cursor: ViewCursor) -> bool {
-        self.cursor = Some(cursor);
-        match self.row_of_line(cursor.line) {
-            Some(first) => {
-                self.upper_mark = first + cursor.row;
-                self.mark_known = true;
-            }
-            None => self.mark_known = false,
-        }
-        let end = self.cursor_end();
-        end > ViewCursor::TOP && cursor >= end
-    }
-
-    /// Bring `upper_mark` up to date once the scan covers the cursor
-    pub(crate) fn resync_mark(&mut self) {
-        if let Some(cursor) = self.cursor
-            && !self.mark_known
-        {
-            self.place_cursor(cursor);
-        }
-    }
-
-    /// Scroll the view by `by` rows, up when negative. Returns whether it is at the end now.
-    pub(crate) fn scroll_cursor(&mut self, by: isize) -> bool {
-        let from = self.settle_cursor();
-        let layout = self.cursor_layout();
-        let src = self.data_source.as_ref();
-        let end = self.cursor_end();
-        let up = by < 0;
-        let (mut to, mut moved) = if up {
-            from.backward(src, &layout, by.unsigned_abs())
-        } else {
-            from.forward(src, &layout, by.unsigned_abs())
-        };
-        if to > end {
-            moved -= end.rows_between(src, &layout, to);
-            to = end;
-        }
-        let eof = end > ViewCursor::TOP && to >= end;
-        self.cursor = Some(to);
-        if self.mark_known {
-            self.upper_mark = if up {
-                self.upper_mark.saturating_sub(moved)
-            } else {
-                self.upper_mark.saturating_add(moved)
-            };
-        }
-        eof
-    }
-
-    /// Put line `line` (0 based) at the top, or as near as the end of the text allows
-    pub(crate) fn go_to_line(&mut self, line: usize) -> bool {
-        let at = ViewCursor::at_line(&self.cursor_layout(), line).min(self.cursor_end());
-        self.place_cursor(at)
-    }
-
-    /// Show the end of the text
-    pub(crate) fn go_to_end(&mut self) -> bool {
-        let end = self.cursor_end();
-        self.place_cursor(end)
-    }
-
-    /// Whether the rows on screen belong to the layout before the rescan in progress
-    pub(crate) fn view_is_stale(&self) -> bool {
-        self.scan_job
-            .as_ref()
-            .is_some_and(|job| job.building.is_some())
-    }
-
-    /// Number of lines whose rows are known
-    fn scanned_lines(&self) -> usize {
-        self.scan_job
-            .as_ref()
-            .map_or(self.screen.line_count, |job| job.next_line)
-    }
-
     /// Pick up what was appended to the source since the last scan
     ///
     /// Only the lines from the last one on are scanned again (the last line may have been
-    /// unterminated and grown), and cached rows are only dropped when they overlap them. A
-    /// source that shrank, or one whose line number gutter got wider, needs a full rescan
-    /// instead. Like [`begin_rescan`](Self::begin_rescan) this only starts the job.
+    /// unterminated and grown). A source that shrank, or one whose line number gutter got
+    /// wider while a search is on (the rows wrap differently), needs a full rescan instead.
+    /// Like [`begin_rescan`](Self::begin_rescan) this only starts the job.
     pub(crate) fn refresh_from_source(&mut self) {
         let old_count = self.screen.line_count;
         let new_count = self.data_source.line_count();
         let gutter_changed = self.line_numbers.is_on()
             && minus_core::utils::digits(new_count) != minus_core::utils::digits(old_count);
-        if new_count < old_count || gutter_changed {
-            self.begin_rescan(self.capture_anchor());
+        let searching = self.has_search_term();
+        if new_count < old_count || (gutter_changed && searching) {
+            self.begin_rescan();
             return;
         }
 
         // The open last line may have grown, so the scan resumes at it
-        let (from_line, first_row) = if self.screen.unterminated > 0 {
-            (
-                old_count.saturating_sub(1),
-                self.screen.row_count - self.screen.unterminated,
-            )
+        let resume = if self.screen.tail_line.is_some() {
+            old_count.saturating_sub(1)
         } else {
-            (old_count, self.screen.row_count)
+            old_count
         };
+        self.snapshot_source();
+        if !self.needs_scan() {
+            return;
+        }
+        #[cfg(feature = "search")]
+        {
+            drop(self.search_state.search_idx.split_off(&ViewCursor {
+                line: resume,
+                row: 0,
+            }));
+        }
+        self.scan_job = Some(ScanJob::new(resume..new_count, None, new_count, false));
+        self.format_prompt();
+    }
 
-        self.screen.line_count = new_count;
-        if self.screen.window.end() > first_row {
-            self.screen.window.invalidate();
+    #[cfg_attr(not(feature = "search"), allow(clippy::unused_self))]
+    const fn has_search_term(&self) -> bool {
+        #[cfg(feature = "search")]
+        {
+            self.search_state.search_term.is_some()
         }
-        if self.screen.header.end() > first_row {
-            self.screen.header.invalidate();
+        #[cfg(not(feature = "search"))]
+        {
+            false
         }
-        self.scan_job = Some(ScanJob {
-            next_line: from_line,
-            next_row: first_row,
-            end_line: new_count,
-            last_line_row: first_row,
-            full: false,
-            anchor: None,
-            building: None,
-            #[cfg(feature = "search")]
-            jump: false,
-            last_redraw: Instant::now(),
-        });
     }
 
     /// Scan for up to `budget` (everything when `None`) and queue the redraws that are due
@@ -632,12 +514,17 @@ impl PagerState {
             return true;
         };
         let started = Instant::now();
+        #[allow(unused_mut)]
         let mut moved = false;
 
-        while job.next_line < job.end_line {
+        loop {
+            job.advance();
+            if job.is_done() {
+                break;
+            }
             let to = (job.next_line + SCAN_CHUNK).min(job.end_line);
-            self.scan_chunk(&mut job, to);
-            moved |= self.pass_anchor(&mut job);
+            self.scan_chunk(&job, to);
+            job.next_line = to;
             #[cfg(feature = "search")]
             {
                 moved |= self.jump_to_match(&mut job);
@@ -646,117 +533,50 @@ impl PagerState {
                 break;
             }
         }
-        let finished = job.next_line >= job.end_line;
 
-        if finished {
+        if moved {
+            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        }
+        if job.is_done() {
             self.finish_job(&job, command_queue);
-        } else if job.full {
-            // Redraw at once while the screen isn't full yet, else only now and then
-            let filling = self.screen.row_count < self.upper_mark + self.rows;
-            if self.cursor.is_some() {
-                // The screen doesn't depend on the scan, only the progress in the prompt does
-                if job.last_redraw.elapsed() >= SCAN_REDRAW {
-                    job.last_redraw = Instant::now();
-                    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-                }
-            } else if moved || filling || job.last_redraw.elapsed() >= SCAN_REDRAW {
-                job.last_redraw = Instant::now();
-                command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-            }
-            self.scan_job = Some(job);
-            self.format_prompt();
-        } else {
-            self.scan_job = Some(job);
+            return true;
         }
-        finished
+        if job.last_redraw.elapsed() >= SCAN_REDRAW {
+            job.last_redraw = Instant::now();
+            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        }
+        self.scan_job = Some(job);
+        self.format_prompt();
+        false
     }
 
-    /// Scan lines `job.next_line..to` into whichever layout the job is filling
-    fn scan_chunk(&mut self, job: &mut ScanJob, to: usize) {
+    /// Scan lines `job.next_line..to` into the screen's statistics
+    fn scan_chunk(&mut self, job: &ScanJob, to: usize) {
         let layout = RowLayout::new(
             self.line_numbers,
             self.cols,
             self.screen.line_wrapping,
-            job.end_line,
+            job.line_count,
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
         );
-        if let Some(b) = &mut job.building {
-            scan_range(
-                self.data_source.as_ref(),
-                &layout,
-                job.next_line,
-                to,
-                job.next_row,
-                &mut b.map,
-                &mut b.stats,
-            );
-            job.next_row = b.stats.row_count;
-            job.last_line_row = b.stats.last_line_row;
-        } else {
-            let mut stats = ScanStats {
-                row_count: self.screen.row_count,
-                max_line_length: self.screen.max_line_length,
-                last_line_row: job.last_line_row,
-                #[cfg(feature = "search")]
-                search_idx: std::mem::take(&mut self.search_state.search_idx),
-            };
-            scan_range(
-                self.data_source.as_ref(),
-                &layout,
-                job.next_line,
-                to,
-                job.next_row,
-                &mut self.lines_to_row_map,
-                &mut stats,
-            );
-            self.screen.row_count = stats.row_count;
-            self.screen.max_line_length = stats.max_line_length;
+        let mut stats = ScanStats {
+            max_line_length: self.screen.max_line_length,
             #[cfg(feature = "search")]
-            {
-                self.search_state.search_idx = stats.search_idx;
-            }
-            job.next_row = stats.row_count;
-            job.last_line_row = stats.last_line_row;
-        }
-        job.next_line = to;
-    }
-
-    /// Switch the screen to the new layout once the scan has passed the anchor line
-    ///
-    /// Returns whether it did.
-    fn pass_anchor(&mut self, job: &mut ScanJob) -> bool {
-        let (Some(anchor), true) = (job.anchor, job.next_line > job.anchor.unwrap_or(0)) else {
-            return false;
+            search_idx: std::mem::take(&mut self.search_state.search_idx),
         };
-        let Some(b) = job.building.take() else {
-            return false;
-        };
-        let layout = RowLayout::new(
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            job.end_line,
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
+        scan_range(
+            self.data_source.as_ref(),
+            &layout,
+            job.next_line,
+            to,
+            &mut stats,
         );
-        let row = b
-            .map
-            .row_of_line(self.data_source.as_ref(), &layout, anchor)
-            .unwrap_or(0);
-        self.lines_to_row_map = b.map;
-        self.screen.line_count = job.end_line;
-        self.screen.row_count = b.stats.row_count;
-        self.screen.max_line_length = b.stats.max_line_length;
+        self.screen.max_line_length = stats.max_line_length;
         #[cfg(feature = "search")]
         {
-            self.search_state.search_idx = b.stats.search_idx;
+            self.search_state.search_idx = stats.search_idx;
         }
-        self.screen.window.invalidate();
-        self.screen.header.invalidate();
-        self.upper_mark = row;
-        job.anchor = None;
-        true
     }
 
     /// Move to the first match at or after the view, once there is one
@@ -764,124 +584,38 @@ impl PagerState {
     /// Returns whether the view moved.
     #[cfg(feature = "search")]
     fn jump_to_match(&mut self, job: &mut ScanJob) -> bool {
-        if !job.jump || job.building.is_some() {
+        if !job.jump {
             return false;
         }
-        let Some(&row) = self.search_state.search_idx.range(self.upper_mark..).next() else {
+        let idx = &self.search_state.search_idx;
+        // Past the end the search wraps to the first match, which the scan has seen by the time
+        // it is back at the start
+        let found = idx
+            .range(self.view..)
+            .next()
+            .or_else(|| idx.first().filter(|_| job.wrapped))
+            .copied();
+        let Some(found) = found else {
             return false;
         };
-        self.search_state.search_mark = self.search_state.search_idx.range(..row).count();
-        self.upper_mark = row;
-        self.cursor = None;
         job.jump = false;
+        self.search_state.current_match = Some(found);
+        self.view = found;
         true
     }
 
     /// Wrap up a job whose lines are all scanned
     fn finish_job(&mut self, job: &ScanJob, command_queue: &mut CommandQueue) {
-        // An open last line is the only one new data can merge into. Remember its rows and
-        // content so the diff check can spot appends that don't change the line count.
-        let count = self.screen.line_count;
-        let open = count > 0 && !self.data_source.last_line_terminated();
-        self.screen.unterminated = if open {
-            self.screen.row_count - job.last_line_row
-        } else {
-            0
-        };
-        self.screen.tail_line = if open {
-            self.data_source.line(count - 1).map(Cow::into_owned)
-        } else {
-            None
-        };
-
         #[cfg(feature = "search")]
-        {
-            let idx = &self.search_state.search_idx;
-            if job.jump && !idx.is_empty() {
-                // Nothing at or after the view: wrap to the first match
-                self.upper_mark = idx.iter().next().copied().unwrap_or(0);
-                self.cursor = None;
-            } else if job.jump {
-                command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
-            }
-            self.search_state.search_mark =
-                next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
+        if job.jump {
+            command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
         }
-        self.resync_mark();
+        let _ = job;
         self.format_prompt();
-
-        if job.full || !self.follow_output {
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        } else {
-            command_queue.push_back(Command::Io(IoCommand::SetUpperMark(self.screen.row_count)));
-        }
         command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
     }
 
-    /// Format the rows `start..end` into the cache unless it already holds them
-    ///
-    /// Everything that reads rows to draw them calls this first, then reads them back with
-    /// [`Screen::row`]. A range inside the sticky header is served from the header's own
-    /// cache; any other range gets a window of one extra page on each side so scrolling by
-    /// a few rows stays cheap.
-    pub(crate) fn ensure_rows(&mut self, start: usize, end: usize) {
-        if self.view_is_stale() {
-            return;
-        }
-        let row_count = self.screen.row_count;
-        let range = start..end.min(row_count);
-        let frozen = self.frozen_rows();
-        let in_header = range.end <= frozen;
-
-        let (cache, wanted) = if in_header {
-            (&self.screen.header, 0..frozen)
-        } else {
-            let page = self.rows.max(1);
-            (
-                &self.screen.window,
-                range.start.saturating_sub(page)..range.end.saturating_add(page).min(row_count),
-            )
-        };
-        if cache.covers(&range) {
-            return;
-        }
-
-        let layout = RowLayout::new(
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            self.screen.line_count,
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        );
-        let rows = format_row_range(
-            self.data_source.as_ref(),
-            &layout,
-            &self.lines_to_row_map,
-            row_count,
-            wanted.clone(),
-        );
-        let cache = if in_header {
-            &mut self.screen.header
-        } else {
-            &mut self.screen.window
-        };
-        cache.set(wanted.start, rows);
-    }
-
-    /// Every formatted row, for tests that check the layout of the whole text
-    #[cfg(test)]
-    pub(crate) fn all_rows(&self) -> Vec<String> {
-        format_row_range(
-            self.data_source.as_ref(),
-            &self.row_layout(),
-            &self.lines_to_row_map,
-            self.screen.row_count,
-            0..self.screen.row_count,
-        )
-    }
-
-    /// Checks whether the data source changed since the last formatting
+    /// Checks whether the data source changed since the last scan
     ///
     /// This is the diff the dynamic loop runs on every poll: a complete source short-circuits,
     /// a line-count change means new lines, and an open tail is the only thing that can change
@@ -895,7 +629,7 @@ impl PagerState {
         if new_count != self.screen.line_count {
             return true;
         }
-        if self.screen.unterminated > 0 {
+        if self.screen.tail_line.is_some() {
             // Terminating the tail leaves its text as it was, so check that as well
             return src.last_line_terminated()
                 || src.line(new_count - 1).as_deref() != self.screen.tail_line.as_deref();
@@ -921,18 +655,19 @@ impl PagerState {
         let mut search_str = String::new();
         #[cfg(feature = "search")]
         if !self.search_state.search_idx.is_empty() {
-            search_str.push(' ');
-            search_str.push_str(&(self.search_state.search_mark + 1).to_string());
-            search_str.push('/');
-            search_str.push_str(&self.search_state.search_idx.len().to_string());
-            search_str.push(' ');
+            let idx = &self.search_state.search_idx;
+            let at = self.search_state.current_match.unwrap_or(self.view);
+            // The total is only known once the scan has seen the whole text
+            let total = if self.scan_job.is_some() {
+                "?".to_string()
+            } else {
+                idx.len().to_string()
+            };
+            write!(search_str, " {}/{total} ", idx.range(..at).count() + 1).unwrap();
         }
 
         // And get the string that will contain the prefix_num
         let mut prefix_str = String::new();
-        if let Some(job) = self.scan_job.as_ref().filter(|job| job.full) {
-            write!(prefix_str, " scanning {}% ", job.percent()).unwrap();
-        }
         if !self.prefix_num.is_empty() {
             prefix_str.push(' ');
             prefix_str.push_str(&self.prefix_num);
@@ -1014,7 +749,7 @@ impl PagerState {
 
         let saved = HelpState {
             screen: std::mem::take(&mut self.screen),
-            upper_mark: self.upper_mark,
+            view: self.view,
             left_mark: self.left_mark,
             prompt: std::mem::take(&mut self.prompt),
             follow_output: self.follow_output,
@@ -1025,7 +760,7 @@ impl PagerState {
 
         self.screen = Screen::default();
         self.screen.line_wrapping = false;
-        self.upper_mark = 0;
+        self.view = ViewCursor::TOP;
         self.left_mark = 0;
         self.follow_output = false;
         self.line_numbers = LineNumbers::Disabled;
@@ -1040,7 +775,7 @@ impl PagerState {
     pub(crate) fn exit_help(&mut self) {
         if let Some(saved) = self.help_state.take() {
             self.screen = saved.screen;
-            self.upper_mark = saved.upper_mark;
+            self.view = saved.view;
             self.left_mark = saved.left_mark;
             self.prompt = saved.prompt;
             self.follow_output = saved.follow_output;
@@ -1065,47 +800,38 @@ impl PagerState {
         }
     }
 
-    /// How the current text turns into rows
-    const fn row_layout(&self) -> RowLayout<'_> {
+    /// How the text turns into rows right now. It reads the live number of lines, as the
+    /// screen is drawn from the source and not from a scan.
+    pub(crate) fn layout(&self) -> RowLayout<'_> {
         RowLayout::new(
             self.line_numbers,
             self.cols,
             self.screen.line_wrapping,
-            self.screen.line_count,
+            self.data_source.line_count(),
             #[cfg(feature = "search")]
             self.search_state.search_term.as_ref(),
         )
     }
 
-    /// The first display row of line `line`, if there is such a line
-    pub(crate) fn row_of_line(&self, line: usize) -> Option<usize> {
-        if line >= self.scanned_lines() {
-            return None;
-        }
-        self.lines_to_row_map
-            .row_of_line(self.data_source.as_ref(), &self.row_layout(), line)
-    }
-
-    /// The line that display row `row` belongs to, if there are any lines
-    pub(crate) fn line_of_row(&self, row: usize) -> Option<usize> {
-        if self.scan_job.is_some() && row >= self.screen.row_count {
-            return None;
-        }
-        self.lines_to_row_map
-            .line_of_row(self.data_source.as_ref(), &self.row_layout(), row)
-    }
-
     /// Number of display rows occupied by the frozen sticky header.
     ///
-    /// Logical lines are mapped through [`LinesRowMap`] so wrapped frozen lines stay
-    /// together, then the result is capped to the terminal height minus the prompt.
+    /// Frozen lines are wrapped as a whole, then the result is capped to the terminal height
+    /// minus the prompt.
     pub(crate) fn frozen_rows(&self) -> usize {
         if self.frozen_lines == 0 {
             return 0;
         }
-        let row_count = self.screen.formatted_lines_count();
-        let frozen = self.row_of_line(self.frozen_lines).unwrap_or(row_count);
-        frozen.min(row_count).min(self.rows.saturating_sub(1))
+        let cap = self.rows.saturating_sub(1);
+        let layout = self.layout();
+        let lines = self.frozen_lines.min(layout.line_count);
+        let mut rows = 0;
+        for (idx, text) in (0..lines).zip(self.data_source.lines(0..lines)) {
+            rows += layout.row_span(&text, idx);
+            if rows >= cap {
+                break;
+            }
+        }
+        rows.min(cap)
     }
 
     /// Snapshot of the viewport geometry. All scrolling rules live in [`Viewport`]
@@ -1113,8 +839,6 @@ impl PagerState {
         Viewport {
             rows: self.rows,
             frozen: self.frozen_rows(),
-            row_count: self.screen.formatted_lines_count(),
-            upper_mark: self.upper_mark,
         }
     }
 
@@ -1123,24 +847,154 @@ impl PagerState {
         self.viewport().content_rows()
     }
 
-    /// Largest valid upper mark for the current viewport and frozen header.
-    pub(crate) fn max_upper_mark(&self) -> usize {
-        self.viewport().max_upper_mark()
+    /// The first view that doesn't overlap the sticky header
+    pub(crate) fn first_view(&self) -> ViewCursor {
+        let frozen = self.frozen_rows();
+        if frozen == 0 {
+            return ViewCursor::TOP;
+        }
+        ViewCursor::TOP
+            .forward(self.data_source.as_ref(), &self.layout(), frozen)
+            .0
     }
 
-    /// Whether `upper_mark` has reached the end of the scrollable content.
-    pub(crate) fn is_at_eof(&self, upper_mark: usize) -> bool {
-        self.viewport().is_at_eof(upper_mark)
+    /// The last view that still fills the screen, or the first one for a short text
+    pub(crate) fn last_view(&self) -> ViewCursor {
+        ViewCursor::end(
+            self.data_source.as_ref(),
+            &self.layout(),
+            self.content_rows(),
+        )
+        .max(self.first_view())
+    }
+
+    /// Keep the view on a row that exists, as the text or the terminal may have changed
+    pub(crate) fn settle_view(&mut self) -> ViewCursor {
+        let layout = self.layout();
+        let mut view = self.view.max(self.first_view()).min(self.last_view());
+        let text = self.data_source.line(view.line).unwrap_or_default();
+        view.row = view
+            .row
+            .min(layout.row_span(&text, view.line).saturating_sub(1));
+        self.view = view;
+        view
+    }
+
+    /// Whether the view is at the end of the text
+    pub(crate) fn is_at_eof(&self) -> bool {
+        let last = self.last_view();
+        last > self.first_view() && self.view >= last
+    }
+
+    /// Put the view at `view`, as near as the text allows. Returns whether that is the end.
+    pub(crate) fn set_view(&mut self, view: ViewCursor) -> bool {
+        self.view = view;
+        self.settle_view();
+        self.is_at_eof()
+    }
+
+    /// Scroll the view by `by` rows, up when negative
+    ///
+    /// Returns the rows it actually moved (with the same sign) and whether it is at the end.
+    pub(crate) fn scroll_view(&mut self, by: isize) -> (isize, bool) {
+        let from = self.settle_view();
+        let layout = self.layout();
+        let src = self.data_source.as_ref();
+        let (first, last) = (self.first_view(), self.last_view());
+        let (to, moved) = if by < 0 {
+            let (to, moved) = from.backward(src, &layout, by.unsigned_abs());
+            if to < first {
+                (first, moved - to.rows_between(src, &layout, first))
+            } else {
+                (to, moved)
+            }
+        } else {
+            let (to, moved) = from.forward(src, &layout, by.unsigned_abs());
+            if to > last {
+                (last, moved - last.rows_between(src, &layout, to))
+            } else {
+                (to, moved)
+            }
+        };
+        self.view = to;
+        let moved = isize::try_from(moved).unwrap_or(isize::MAX);
+        (if by < 0 { -moved } else { moved }, self.is_at_eof())
+    }
+
+    /// Move to the `n`th match after the view (or before it when `forward` is false), wrapping
+    /// around the text once the scan has seen all of it
+    ///
+    /// Returns whether it moved, and if so whether the view is at the end now.
+    #[cfg(feature = "search")]
+    pub(crate) fn jump_to_nth_match(&mut self, n: usize, forward: bool) -> Option<bool> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let idx = &self.search_state.search_idx;
+        let len = idx.len();
+        let complete = self.scan_job.is_none();
+        let n = n.max(1);
+        let target = if forward {
+            let after = idx.range((Excluded(self.view), Unbounded)).count();
+            let first_after = len - after;
+            let at = first_after + n - 1;
+            if at < len {
+                at
+            } else if complete {
+                at % len
+            } else {
+                return None;
+            }
+        } else {
+            let before = idx.range(..self.view).count();
+            if before >= n {
+                before - n
+            } else if complete && len > 0 {
+                (before + len - n % len) % len
+            } else {
+                return None;
+            }
+        };
+        let found = *idx.iter().nth(target)?;
+        self.search_state.current_match = Some(found);
+        Some(self.set_view(found))
+    }
+
+    /// Put line `line` (0 based) at the top, or as near as the end of the text allows
+    pub(crate) fn go_to_line(&mut self, line: usize) -> bool {
+        let at = ViewCursor::at_line(&self.layout(), line);
+        self.set_view(at)
+    }
+
+    /// Show the end of the text
+    pub(crate) fn go_to_end(&mut self) -> bool {
+        self.set_view(self.last_view())
+    }
+
+    /// The text position drawn at terminal row `y`, if there is text
+    pub(crate) fn position_at_screen_row(&self, y: usize) -> Option<ViewCursor> {
+        let vp = self.viewport();
+        if y >= vp.writable_rows() || self.data_source.line_count() == 0 {
+            return None;
+        }
+        let (from, rows) = if y < vp.frozen {
+            (ViewCursor::TOP, y)
+        } else {
+            (self.view, y - vp.frozen)
+        };
+        Some(
+            from.forward(self.data_source.as_ref(), &self.layout(), rows)
+                .0,
+        )
     }
 
     pub(crate) fn selection_from_coordinates(&self, x: u16, y: u16) -> Option<Selection> {
-        let absolute_row = self.viewport().absolute_row(usize::from(y))?;
+        let cursor = self.position_at_screen_row(usize::from(y))?;
         let mut col = usize::from(x).saturating_sub(self.line_number_padding());
         if !self.screen.line_wrapping {
             col = col.saturating_add(self.left_mark);
         }
 
-        Some(Selection { absolute_row, col })
+        Some(Selection { cursor, col })
     }
 
     pub(crate) const fn clear_selection(&mut self) {
@@ -1150,8 +1004,7 @@ impl PagerState {
 
     pub(crate) fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
-        let start_line = self.line_of_row(start.absolute_row)?;
-        let end_line = self.line_of_row(end.absolute_row)?;
+        let (start_line, end_line) = (start.cursor.line, end.cursor.line);
 
         let mut selected: Vec<String> = Vec::with_capacity(end_line.saturating_sub(start_line) + 1);
         for line_idx in start_line..=end_line {
@@ -1159,13 +1012,12 @@ impl PagerState {
             let line = self.data_source.line(line_idx)?;
             let line_len = screen::visible_chars(&line).count();
             let start_col = if line_idx == start_line {
-                self.selection_col_in_line(start, line_idx, &line)
-                    .min(line_len)
+                self.selection_col_in_line(start, &line).min(line_len)
             } else {
                 0
             };
             let end_col = if line_idx == end_line {
-                self.selection_col_in_line(end, line_idx, &line)
+                self.selection_col_in_line(end, &line)
                     .saturating_add(1)
                     .min(line_len)
             } else {
@@ -1183,65 +1035,50 @@ impl PagerState {
         Some(selected.join("\n"))
     }
 
-    /// The rows `start..end` ready to be written to the terminal, with the selection highlighted
-    /// and horizontal scrolling applied. Formats them first if they aren't cached.
-    pub(crate) fn render_rows_for_display(
-        &mut self,
-        start: usize,
-        end: usize,
-    ) -> Vec<Cow<'_, str>> {
-        self.ensure_rows(start, end);
-        (start..end)
-            .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
+    /// The header followed by the page that is on screen, ready to be written to the terminal
+    pub(crate) fn render_screen(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.render_rows(ViewCursor::TOP, self.frozen_rows()),
+            self.render_rows(self.view, self.content_rows()),
+        )
+    }
+
+    /// `count` rows from `from`, with the selection highlighted and horizontal scrolling applied
+    pub(crate) fn render_rows(&self, from: ViewCursor, count: usize) -> Vec<String> {
+        rows_from(self.data_source.as_ref(), &self.layout(), from, count)
+            .into_iter()
+            .map(|(at, raw)| self.render_row(at, &raw))
             .collect()
     }
 
-    /// The rows that fill the screen from `cursor`, cropped for horizontal scrolling
-    pub(crate) fn render_rows_from_cursor(&self, cursor: ViewCursor) -> Vec<Cow<'_, str>> {
-        let rows = screen::rows_from(
-            self.data_source.as_ref(),
-            &self.cursor_layout(),
-            cursor,
-            self.content_rows(),
-        );
-        rows.into_iter()
-            .map(|row| {
-                if self.screen.line_wrapping {
-                    Cow::Owned(row)
-                } else {
-                    Cow::Owned(self.crop_row_for_horizontal_scroll(&row).into_owned())
-                }
-            })
-            .collect()
-    }
-
-    fn render_row_for_display(&self, absolute_row: usize) -> Option<Cow<'_, str>> {
-        let raw_row = self.screen.row(absolute_row)?;
-        let Some((start_col, end_col)) = self.selection_bounds_for_row(absolute_row) else {
-            return Some(if self.screen.line_wrapping {
-                raw_row.into()
+    fn render_row(&self, at: ViewCursor, raw_row: &str) -> String {
+        let Some((start_col, end_col)) = self.selection_bounds_for_row(at) else {
+            return if self.screen.line_wrapping {
+                raw_row.to_string()
             } else {
-                self.crop_row_for_horizontal_scroll(raw_row)
-            });
+                self.crop_row_for_horizontal_scroll(raw_row).into_owned()
+            };
         };
 
         let prefix_width = self.line_number_padding();
         if self.screen.line_wrapping {
-            return Some(highlight_visible_range(
+            return highlight_visible_range(
                 Cow::Borrowed(raw_row),
                 prefix_width.saturating_add(start_col),
                 prefix_width.saturating_add(end_col),
-            ));
+            )
+            .into_owned();
         }
 
         let row = self.crop_row_for_horizontal_scroll(raw_row);
         let visible_start = start_col.saturating_sub(self.left_mark);
         let visible_end = end_col.saturating_sub(self.left_mark);
-        Some(highlight_visible_range(
+        highlight_visible_range(
             row,
             prefix_width.saturating_add(visible_start),
             prefix_width.saturating_add(visible_end),
-        ))
+        )
+        .into_owned()
     }
 
     fn crop_row_for_horizontal_scroll<'a>(&self, row: &'a str) -> Cow<'a, str> {
@@ -1250,7 +1087,7 @@ impl PagerState {
             self.cols,
             self.left_mark,
             self.line_numbers.is_on(),
-            self.screen.line_count(),
+            self.data_source.line_count(),
         );
 
         if self.left_mark < row.len() {
@@ -1264,27 +1101,23 @@ impl PagerState {
         }
     }
 
-    const fn line_number_padding(&self) -> usize {
+    fn line_number_padding(&self) -> usize {
         if self.line_numbers.is_on() {
-            LineNumbers::gutter_width(minus_core::utils::digits(self.screen.line_count()))
+            LineNumbers::gutter_width(minus_core::utils::digits(self.data_source.line_count()))
         } else {
             0
         }
     }
 
-    fn selection_bounds_for_row(&self, absolute_row: usize) -> Option<(usize, usize)> {
+    fn selection_bounds_for_row(&self, at: ViewCursor) -> Option<(usize, usize)> {
         let (start, end) = self.normalized_selection()?;
 
-        if absolute_row < start.absolute_row || absolute_row > end.absolute_row {
+        if at < start.cursor || at > end.cursor {
             return None;
         }
 
-        let start_col = if absolute_row == start.absolute_row {
-            start.col
-        } else {
-            0
-        };
-        let end_col = if absolute_row == end.absolute_row {
+        let start_col = if at == start.cursor { start.col } else { 0 };
+        let end_col = if at == end.cursor {
             end.col.saturating_add(1)
         } else {
             usize::MAX
@@ -1296,35 +1129,28 @@ impl PagerState {
         let s_start = self.selection_anchor?;
         let s_end = self.selection?;
 
-        Some(
-            if s_start.absolute_row > s_end.absolute_row
-                || (s_start.absolute_row == s_end.absolute_row && s_start.col > s_end.col)
-            {
-                (s_end, s_start)
-            } else {
-                (s_start, s_end)
-            },
-        )
+        Some(if s_start > s_end {
+            (s_end, s_start)
+        } else {
+            (s_start, s_end)
+        })
     }
 
-    fn selection_col_in_line(&self, selection: Selection, line_idx: usize, line: &str) -> usize {
+    fn selection_col_in_line(&self, selection: Selection, line: &str) -> usize {
         if !self.screen.line_wrapping {
             return selection.col;
         }
 
-        let Some(line_start_row) = self.row_of_line(line_idx) else {
-            return selection.col;
-        };
-        let row_in_line = selection.absolute_row.saturating_sub(line_start_row);
         let cols_avail = if self.line_numbers.is_on() {
             LineNumbers::wrap_cols(
                 self.cols,
-                minus_core::utils::digits(self.screen.line_count()),
+                minus_core::utils::digits(self.data_source.line_count()),
             )
         } else {
             self.cols
         };
-        let preceding_chars = screen::wrapped_row_start_chars(line, cols_avail, row_in_line);
+        let preceding_chars =
+            screen::wrapped_row_start_chars(line, cols_avail, selection.cursor.row);
 
         preceding_chars.saturating_add(selection.col)
     }
@@ -1381,11 +1207,78 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
     out.into()
 }
 
+/// Helpers for tests, which think in display rows of the whole text
+#[cfg(test)]
+impl PagerState {
+    /// Every formatted row of the text
+    pub(crate) fn all_rows(&self) -> Vec<String> {
+        rows_from(
+            self.data_source.as_ref(),
+            &self.layout(),
+            ViewCursor::TOP,
+            usize::MAX,
+        )
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect()
+    }
+
+    /// Number of display rows of the text
+    pub(crate) fn row_count(&self) -> usize {
+        self.all_rows().len()
+    }
+
+    /// The display row the view is at
+    pub(crate) fn mark(&self) -> usize {
+        self.mark_of(self.view)
+    }
+
+    /// The display row `view` is at
+    pub(crate) fn mark_of(&self, view: ViewCursor) -> usize {
+        ViewCursor::TOP.rows_between(self.data_source.as_ref(), &self.layout(), view)
+    }
+
+    /// The selection end at display row `row`
+    pub(crate) fn sel(&self, row: usize, col: usize) -> Selection {
+        Selection {
+            cursor: ViewCursor::TOP
+                .forward(self.data_source.as_ref(), &self.layout(), row)
+                .0,
+            col,
+        }
+    }
+
+    /// Put the view at display row `row`
+    pub(crate) fn set_mark(&mut self, row: usize) {
+        self.view = ViewCursor::TOP
+            .forward(self.data_source.as_ref(), &self.layout(), row)
+            .0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PagerState, Selection};
+    use super::{PagerState, ViewCursor};
     use crate::{LineNumbers, source::InMemorySource};
+    use parking_lot::Mutex;
     use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn numbered_source(lines: usize) -> InMemorySource {
+        let mut source = InMemorySource::new();
+        for i in 0..lines {
+            source.append(&format!("line {i}\n"));
+        }
+        source
+    }
+
+    fn state_for(source: InMemorySource) -> PagerState {
+        let mut ps = PagerState::new().unwrap();
+        ps.data_source = Box::new(source);
+        ps.reformat_display();
+        ps
+    }
 
     #[test]
     fn frozen_lines_use_logical_lines_and_clamp_to_viewport() {
@@ -1405,32 +1298,14 @@ mod tests {
         // The first logical line wraps into two display rows and stays whole.
         assert_eq!(ps.frozen_rows(), 2);
         assert_eq!(ps.content_rows(), 7);
-        assert_eq!(ps.max_upper_mark(), 4);
+        assert_eq!(ps.mark_of(ps.last_view()), 4);
 
-        ps.upper_mark = 4;
+        ps.set_mark(4);
         // Rows inside the frozen header map to themselves.
-        assert_eq!(
-            ps.selection_from_coordinates(0, 1),
-            Some(Selection {
-                absolute_row: 1,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.selection_from_coordinates(0, 1), Some(ps.sel(1, 0)));
         // Content rows are offset by the frozen header.
-        assert_eq!(
-            ps.selection_from_coordinates(0, 2),
-            Some(Selection {
-                absolute_row: 4,
-                col: 0,
-            })
-        );
-        assert_eq!(
-            ps.selection_from_coordinates(0, 8),
-            Some(Selection {
-                absolute_row: 10,
-                col: 0,
-            })
-        );
+        assert_eq!(ps.selection_from_coordinates(0, 2), Some(ps.sel(4, 0)));
+        assert_eq!(ps.selection_from_coordinates(0, 8), Some(ps.sel(10, 0)));
         assert_eq!(ps.selection_from_coordinates(0, 9), None);
 
         // The frozen header is capped to rows - 1 even when more lines are requested.
@@ -1442,9 +1317,7 @@ mod tests {
 
     #[test]
     fn show_help_saves_and_restores_frozen_lines() {
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(InMemorySource::from("a\nb\nc\nd\n"));
-        ps.reformat_display();
+        let mut ps = state_for(InMemorySource::from("a\nb\nc\nd\n"));
         ps.frozen_lines = 2;
 
         ps.show_help();
@@ -1454,6 +1327,16 @@ mod tests {
         ps.exit_help();
         assert_eq!(ps.frozen_lines, 2);
         assert_eq!(ps.frozen_rows(), 2);
+    }
+
+    #[test]
+    fn help_restores_the_view() {
+        let mut ps = state_for(numbered_source(100));
+        ps.go_to_line(40);
+        ps.show_help();
+        assert_eq!(ps.view, ViewCursor::TOP);
+        ps.exit_help();
+        assert_eq!(ps.view, ViewCursor { line: 40, row: 0 });
     }
 
     #[test]
@@ -1467,14 +1350,24 @@ mod tests {
         ps.reformat_display();
         ps.frozen_lines = 2;
 
-        // content rows = 2, max upper mark = 2 + (8 - 2 - 2) = 6
-        assert!(!ps.is_at_eof(5));
-        assert!(ps.is_at_eof(6));
+        // content rows = 2, the last view is at row 2 + (8 - 2 - 2) = 6
+        ps.set_mark(5);
+        assert!(!ps.is_at_eof());
+        ps.set_mark(6);
+        assert!(ps.is_at_eof());
 
         ps.frozen_lines = 0;
-        // content rows = 4, max upper mark = 8 - 4 = 4
-        assert!(!ps.is_at_eof(3));
-        assert!(ps.is_at_eof(4));
+        // content rows = 4, the last view is at row 8 - 4 = 4
+        ps.set_mark(3);
+        assert!(!ps.is_at_eof());
+        ps.set_mark(4);
+        assert!(ps.is_at_eof());
+    }
+
+    #[test]
+    fn a_short_text_is_never_at_eof() {
+        let ps = state_for(InMemorySource::from("a\nb\n"));
+        assert!(!ps.is_at_eof());
     }
 
     #[test]
@@ -1503,102 +1396,22 @@ mod tests {
         ps.cols = 6;
         ps.data_source = Box::new(InMemorySource::from("abcdefghi\njklmnop\n"));
         ps.reformat_display();
-        ps.selection_anchor = Some(Selection {
-            absolute_row: 0,
-            col: 2,
-        });
-        ps.selection = Some(Selection {
-            absolute_row: 2,
-            col: 3,
-        });
+        ps.selection_anchor = Some(ps.sel(0, 2));
+        ps.selection = Some(ps.sel(2, 3));
 
         assert_eq!(ps.extract_selection().as_deref(), Some("cdefghi\njklm"));
     }
 
-    fn numbered_source(lines: usize) -> InMemorySource {
-        let mut source = InMemorySource::new();
-        for i in 0..lines {
-            source.append(&format!("line {i}\n"));
-        }
-        source
-    }
-
     #[test]
-    fn window_serves_the_viewport_with_a_margin_and_follows_scrolling() {
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(numbered_source(1000));
-        ps.reformat_display();
-        assert_eq!(ps.screen.formatted_lines_count(), 1000);
-        // Nothing is formatted until it is asked for
-        assert_eq!(ps.screen.row(0), None);
-
-        // 10 terminal rows: the 9 viewport rows plus a page of margin below
-        ps.ensure_rows(0, 9);
-        assert_eq!(ps.screen.row(0), Some("line 0"));
-        assert_eq!(ps.screen.row(18), Some("line 18"));
-        assert_eq!(ps.screen.row(19), None);
-
-        // Scrolling inside the margin reuses the window as it is
-        ps.ensure_rows(5, 14);
-        assert_eq!(ps.screen.window.len(), 19);
-
-        // A jump replaces the window instead of growing it
-        ps.ensure_rows(500, 509);
-        assert_eq!(ps.screen.row(0), None);
-        assert_eq!(ps.screen.row(490), Some("line 490"));
-        assert_eq!(ps.screen.row(518), Some("line 518"));
-        assert_eq!(ps.screen.window.len(), 29);
-
-        // Past the end it is clamped to the rows that exist
-        ps.ensure_rows(995, 1005);
-        assert_eq!(ps.screen.row(999), Some("line 999"));
-        assert_eq!(ps.screen.row(1000), None);
+    fn selection_rows_follow_the_view() {
+        let mut ps = state_for(numbered_source(100));
+        ps.go_to_line(50);
+        let at = ps.selection_from_coordinates(0, 3).unwrap();
+        assert_eq!(at.cursor, ViewCursor { line: 53, row: 0 });
     }
-
-    #[test]
-    fn cached_rows_stay_bounded_for_a_huge_source() {
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(numbered_source(100_000));
-        ps.reformat_display();
-        assert_eq!(ps.screen.formatted_lines_count(), 100_000);
-
-        for mark in [0, 50_000, 99_990, 10, 70_000] {
-            ps.upper_mark = mark;
-            let rows = ps.render_rows_for_display(mark, mark + 9);
-            assert_eq!(rows.len(), 9);
-            // viewport plus a page of margin on each side, never more
-            assert!(ps.screen.window.len() <= 9 + 2 * ps.rows, "at {mark}");
-        }
-    }
-
-    #[test]
-    fn sticky_header_has_its_own_cache() {
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(numbered_source(1000));
-        ps.frozen_lines = 2;
-        ps.reformat_display();
-
-        ps.ensure_rows(0, 2);
-        ps.ensure_rows(500, 507);
-        // Scrolling the content doesn't evict the header
-        assert_eq!(ps.screen.row(1), Some("line 1"));
-        assert_eq!(ps.screen.row(500), Some("line 500"));
-    }
-
-    /// A fresh full scan of the same source, to compare an incrementally refreshed state with
-    fn full_rescan(ps: &PagerState, source: &std::sync::Arc<Mutex<InMemorySource>>) -> PagerState {
-        let mut fresh = PagerState::new().unwrap();
-        fresh.cols = ps.cols;
-        fresh.line_numbers = ps.line_numbers;
-        fresh.data_source = Box::new(source.clone());
-        fresh.reformat_display();
-        fresh
-    }
-
-    use parking_lot::Mutex;
 
     /// 5000 lines, every third one wraps at 20 columns; line 3000 holds "needle"
-    fn sliced_state() -> PagerState {
+    fn long_state() -> PagerState {
         let mut text = String::new();
         for i in 0..5000 {
             let needle = if i == 3000 { "needle " } else { "" };
@@ -1616,14 +1429,25 @@ mod tests {
         ps
     }
 
-    /// Run the rescan one chunk at a time, returning how many steps it took
+    /// Run the scan one chunk at a time, returning how many steps it took
     fn step_to_end(ps: &mut PagerState) -> usize {
         let mut queue = crate::minus_core::CommandQueue::new_zero();
         let mut steps = 0;
-        while !ps.step_scan(Some(std::time::Duration::ZERO), &mut queue) {
+        while !ps.step_scan(Some(Duration::ZERO), &mut queue) {
             steps += 1;
         }
         steps
+    }
+
+    #[test]
+    fn nothing_is_scanned_when_nothing_needs_the_whole_text() {
+        let mut ps = long_state();
+        ps.begin_rescan();
+        assert!(ps.scan_job.is_none(), "wrapping on, no search term");
+
+        ps.screen.line_wrapping = false;
+        ps.begin_rescan();
+        assert!(ps.scan_job.is_some(), "the longest line is needed");
     }
 
     #[test]
@@ -1631,104 +1455,142 @@ mod tests {
         #[cfg(feature = "search")]
         let term = regex::Regex::new("pad+ing|1[0-9]{2} ").unwrap();
         for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
-            let mut sliced = sliced_state();
-            sliced.line_numbers = line_numbers;
-            #[cfg(feature = "search")]
-            {
-                sliced.search_state.search_term = Some(term.clone());
+            let mut sliced = long_state();
+            let mut whole = long_state();
+            for ps in [&mut sliced, &mut whole] {
+                ps.line_numbers = line_numbers;
+                ps.screen.line_wrapping = false;
+                #[cfg(feature = "search")]
+                {
+                    ps.search_state.search_term = Some(term.clone());
+                }
             }
-            let mut whole = sliced_state();
-            whole.line_numbers = line_numbers;
-            #[cfg(feature = "search")]
-            {
-                whole.search_state.search_term = Some(term.clone());
-            }
+            // Start in the middle so the scan has to wrap around
+            sliced.go_to_line(2500);
+            whole.go_to_line(2500);
 
-            sliced.begin_rescan(None);
+            sliced.begin_rescan();
             assert!(step_to_end(&mut sliced) >= 2, "ran in a single slice");
             whole.reformat_display();
 
-            assert_eq!(sliced.screen.row_count, whole.screen.row_count);
             assert_eq!(sliced.screen.max_line_length, whole.screen.max_line_length);
-            assert_eq!(sliced.all_rows(), whole.all_rows());
             #[cfg(feature = "search")]
-            assert_eq!(
-                sliced.search_state.search_idx,
-                whole.search_state.search_idx
-            );
+            {
+                assert_eq!(
+                    sliced.search_state.search_idx,
+                    whole.search_state.search_idx
+                );
+                assert!(!sliced.search_state.search_idx.is_empty());
+            }
         }
     }
 
     #[test]
-    fn the_view_stays_on_its_line_across_a_resize() {
-        let mut ps = sliced_state();
-        ps.reformat_display();
-        ps.upper_mark = ps.row_of_line(4000).unwrap();
-        let old_mark = ps.upper_mark;
+    fn the_cursor_moves_without_any_scan() {
+        let mut ps = long_state();
+        ps.begin_rescan();
+        assert!(ps.scan_job.is_none());
 
-        let anchor = ps.capture_anchor();
-        assert_eq!(anchor, Some(4000));
-        ps.cols = 35;
-        ps.begin_rescan(anchor);
-        // Restarting keeps the pin: the second resize can't read the line from stale rows
-        let anchor = ps.capture_anchor();
-        ps.cols = 30;
-        ps.begin_rescan(anchor);
+        assert!(!ps.go_to_line(4000));
+        assert_eq!(ps.view, ViewCursor { line: 4000, row: 0 });
+        let rows = ps.render_rows(ps.view, ps.content_rows());
+        assert!(rows[0].starts_with("line 4000"), "{rows:?}");
+        assert_eq!(rows.len(), ps.content_rows());
 
-        let mut queue = crate::minus_core::CommandQueue::new_zero();
-        ps.step_scan(Some(std::time::Duration::ZERO), &mut queue);
-        assert!(ps.view_is_stale());
-        assert_eq!(
-            ps.upper_mark, old_mark,
-            "the old view stays until the anchor is reached"
-        );
-
-        step_to_end(&mut ps);
-        assert!(!ps.view_is_stale());
-        assert_eq!(ps.line_of_row(ps.upper_mark), Some(4000));
-        assert_eq!(Some(ps.upper_mark), ps.row_of_line(4000));
-
-        let mut fresh = sliced_state();
-        fresh.cols = 30;
-        fresh.reformat_display();
-        assert_eq!(ps.screen.row_count, fresh.screen.row_count);
-        assert_eq!(Some(ps.upper_mark), fresh.row_of_line(4000));
+        ps.scroll_view(3);
+        ps.scroll_view(-1);
+        assert!(ps.go_to_end());
+        let rows = ps.render_rows(ps.view, ps.content_rows());
+        assert_eq!(rows.last().unwrap(), "line 4999");
     }
 
     #[test]
-    fn rows_are_scrollable_up_to_what_is_scanned() {
-        let mut ps = sliced_state();
-        ps.begin_rescan(None);
-        let mut queue = crate::minus_core::CommandQueue::new_zero();
-        ps.step_scan(Some(std::time::Duration::ZERO), &mut queue);
+    fn scrolling_stops_at_both_ends_and_reports_what_moved() {
+        let mut ps = state_for(numbered_source(100));
+        // 9 content rows, so the last view is at row 91
+        assert_eq!(ps.scroll_view(-5), (0, false));
+        assert_eq!(ps.scroll_view(37), (37, false));
+        assert_eq!(ps.mark(), 37);
+        assert_eq!(ps.scroll_view(-50), (-37, false));
+        assert_eq!(ps.mark(), 0);
+        assert_eq!(ps.scroll_view(isize::MAX), (91, true));
+        assert_eq!(ps.mark(), 91);
+        assert_eq!(ps.scroll_view(-3), (-3, false));
+        assert_eq!(ps.mark(), 88);
+    }
 
-        let known = ps.screen.row_count;
-        assert!(known > 0 && known < 5000);
-        assert!(ps.row_of_line(100).is_some());
-        assert_eq!(ps.row_of_line(4000), None);
-        assert_eq!(ps.line_of_row(known + 5), None);
-        ps.ensure_rows(0, ps.rows);
-        assert!(ps.screen.row(0).is_some());
+    #[test]
+    fn a_layout_change_keeps_the_view_on_its_line() {
+        let mut ps = long_state();
+        ps.go_to_line(4000);
+        ps.scroll_view(2);
+        let line = ps.view.line;
+
+        ps.cols = 33;
+        ps.begin_rescan();
+        assert_eq!(ps.settle_view().line, line);
+        assert!(ps.render_rows(ps.view, 1)[0].contains(&format!("line {line}")) || ps.view.row > 0);
+    }
+
+    #[test]
+    fn a_row_past_the_end_of_a_line_is_pulled_back_when_it_gets_fewer_rows() {
+        let mut ps = state_for(InMemorySource::from(format!(
+            "{}\n{}",
+            "word ".repeat(40),
+            "next\n".repeat(50)
+        )));
+        ps.cols = 20;
+        ps.view = ViewCursor { line: 0, row: 5 };
+        assert_eq!(ps.settle_view().row, 5);
+        // At 200 columns the line is a single row, so row 5 is gone
+        ps.cols = 200;
+        assert_eq!(ps.settle_view(), ViewCursor::TOP);
+    }
+
+    #[cfg(feature = "search")]
+    fn searching(term: &str) -> PagerState {
+        let mut ps = long_state();
+        ps.search_state.search_term = regex::Regex::new(term).ok();
+        ps
     }
 
     #[test]
     #[cfg(feature = "search")]
-    fn a_search_jumps_when_it_finds_a_match_not_at_the_end() {
-        let mut ps = sliced_state();
-        ps.reformat_display();
-        ps.search_state.search_term = regex::Regex::new("need(le)").ok();
-
-        ps.begin_search_rescan(ps.capture_anchor());
+    fn a_search_jumps_as_soon_as_the_match_is_found() {
+        let mut ps = searching("need(le)");
+        ps.begin_search_rescan();
         let mut queue = crate::minus_core::CommandQueue::new_zero();
-        while ps.upper_mark == 0 {
-            assert!(!ps.step_scan(Some(std::time::Duration::ZERO), &mut queue));
+        while ps.view == ViewCursor::TOP {
+            assert!(!ps.step_scan(Some(Duration::ZERO), &mut queue));
         }
-        assert_eq!(Some(ps.upper_mark), ps.row_of_line(3000));
+        assert_eq!(ps.view, ViewCursor { line: 3000, row: 0 });
         assert!(ps.scan_job.is_some(), "the scan goes on after the jump");
 
         step_to_end(&mut ps);
         assert_eq!(ps.search_state.search_idx.len(), 1);
-        assert_eq!(ps.search_state.search_mark, 0);
+        assert_eq!(ps.search_state.current_match, Some(ps.view));
+        // The count is only final now
+        ps.format_prompt();
+        assert!(
+            ps.displayed_prompt.contains(" 1/1 "),
+            "{}",
+            ps.displayed_prompt
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn the_count_is_unknown_while_the_scan_runs() {
+        let mut ps = searching("line 1(2) ");
+        ps.begin_search_rescan();
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.step_scan(Some(Duration::ZERO), &mut queue);
+        assert!(!ps.search_state.search_idx.is_empty());
+        assert!(
+            ps.displayed_prompt.contains("/? "),
+            "{}",
+            ps.displayed_prompt
+        );
     }
 
     #[test]
@@ -1736,105 +1598,44 @@ mod tests {
     fn a_search_wraps_to_the_first_match_or_reports_none() {
         use crate::minus_core::commands::Command;
 
-        let mut ps = sliced_state();
-        ps.reformat_display();
-        ps.upper_mark = ps.row_of_line(4000).unwrap();
-        ps.search_state.search_term = regex::Regex::new("line 1(2) ").ok();
-        ps.begin_search_rescan(ps.capture_anchor());
+        let mut ps = searching("line 1(2) ");
+        ps.go_to_line(4000);
         let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.begin_search_rescan();
         ps.finish_scan_with(&mut queue);
-        assert_eq!(
-            Some(ps.upper_mark),
-            ps.row_of_line(12),
-            "{:?}",
-            ps.search_state.search_idx
-        );
+        // Nothing at or after line 4000: it comes back to the first match
+        assert_eq!(ps.view.line, 12);
 
         ps.search_state.search_term = regex::Regex::new("abs(ent)").ok();
-        ps.begin_search_rescan(ps.capture_anchor());
+        ps.begin_search_rescan();
         ps.finish_scan_with(&mut queue);
         assert!(queue.contains(&Command::SendMessage("Pattern not found".to_string())));
     }
 
     #[test]
-    fn the_cursor_moves_without_any_scan() {
-        let mut ps = sliced_state();
-        ps.begin_rescan(None);
-        assert_eq!(ps.screen.row_count, 0, "nothing scanned yet");
-
-        assert!(!ps.go_to_line(4000));
-        assert_eq!(
-            ps.cursor,
-            Some(crate::cursor::ViewCursor { line: 4000, row: 0 })
-        );
-        assert!(!ps.mark_known);
-        let at = ps.settle_cursor();
-        let rows = ps.render_rows_from_cursor(at);
-        assert!(rows[0].starts_with("line 4000"), "{rows:?}");
-        assert_eq!(rows.len(), ps.content_rows());
-
-        ps.scroll_cursor(3);
-        ps.scroll_cursor(-1);
-        assert!(ps.go_to_end());
-        let at = ps.settle_cursor();
-        let rows = ps.render_rows_from_cursor(at);
-        assert_eq!(rows.last().unwrap(), "line 4999");
-
-        // Once the scan has caught up the display row is known again, and it is the right one
-        ps.go_to_line(4000);
-        ps.scroll_cursor(5);
+    #[cfg(feature = "search")]
+    fn next_and_previous_match_walk_the_matches() {
+        let mut ps = searching("line [0-9]*0 ");
+        ps.begin_search_rescan();
         ps.finish_scan();
-        assert!(ps.mark_known);
-        let mut fresh = sliced_state();
-        fresh.reformat_display();
-        let all = fresh.all_rows();
-        let at = ps.settle_cursor();
-        let rows = ps.render_rows_from_cursor(at);
-        assert_eq!(rows[..], all[ps.upper_mark..ps.upper_mark + rows.len()]);
-    }
+        let first = ps.view;
+        assert_eq!(first.line, 0);
 
-    #[test]
-    fn a_layout_change_keeps_the_cursor_line_with_no_pinned_view() {
-        let mut ps = sliced_state();
-        ps.reformat_display();
-        ps.go_to_line(4000);
-        ps.scroll_cursor(2);
-        let line = ps.cursor.unwrap().line;
+        // Only the lines that are both a multiple of 3 (padded) and of 10 match
+        assert_eq!(ps.jump_to_nth_match(1, true), Some(false));
+        assert_eq!(ps.view.line, 30);
+        assert_eq!(ps.jump_to_nth_match(3, true), Some(false));
+        assert_eq!(ps.view.line, 120);
+        assert_eq!(ps.jump_to_nth_match(1, false), Some(false));
+        assert_eq!(ps.view.line, 90);
 
-        let anchor = ps.capture_anchor();
-        ps.cols = 33;
-        ps.begin_rescan(anchor);
-        assert!(!ps.view_is_stale());
-        assert!(!ps.mark_known);
-        assert_eq!(ps.cursor.unwrap().line, line);
-        let at = ps.settle_cursor();
-        assert_eq!(at.line, line);
-        assert!(ps.render_rows_from_cursor(at)[0].contains(&format!("line {line}")) || at.row > 0);
-
-        ps.finish_scan();
-        assert!(ps.mark_known);
-        let first = ps.row_of_line(line).unwrap();
-        assert_eq!(ps.upper_mark, first + ps.cursor.unwrap().row);
-    }
-
-    #[test]
-    fn a_known_mark_follows_scrolling() {
-        let mut ps = sliced_state();
-        ps.reformat_display();
-        ps.go_to_line(1000);
-        let at = ps.upper_mark;
-        ps.scroll_cursor(37);
-        assert_eq!(ps.upper_mark, at + 37);
-        ps.scroll_cursor(-50);
-        assert_eq!(ps.upper_mark, at - 13);
-        ps.scroll_cursor(isize::MAX);
-        assert_eq!(ps.upper_mark, ps.max_upper_mark());
-        ps.scroll_cursor(-3);
-        assert_eq!(ps.upper_mark, ps.max_upper_mark() - 3);
-        assert_eq!(
-            Some(ps.upper_mark),
-            Some(ps.row_of_line(ps.cursor.unwrap().line).unwrap() + ps.cursor.unwrap().row)
-        );
+        // Past the last match, and before the first, it wraps once the scan is complete
+        ps.go_to_end();
+        ps.view = ViewCursor { line: 4999, row: 0 };
+        assert!(ps.jump_to_nth_match(1, true).is_some());
+        assert_eq!(ps.view.line, 0);
+        assert!(ps.jump_to_nth_match(1, false).is_some());
+        assert_eq!(ps.view.line, 4980);
     }
 
     #[test]
@@ -1842,12 +1643,22 @@ mod tests {
         // Chunks that end mid-line, merge into the open last line, wrap, and grow the number
         // of digits in the line number gutter (9 -> 10 and 99 -> 100 lines)
         for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
-            let source = std::sync::Arc::new(Mutex::new(InMemorySource::new()));
-            let mut ps = PagerState::new().unwrap();
-            ps.cols = 15;
-            ps.line_numbers = line_numbers;
-            ps.data_source = Box::new(source.clone());
-            ps.reformat_display();
+            let source = Arc::new(Mutex::new(InMemorySource::new()));
+            let new_state = |source: &Arc<Mutex<InMemorySource>>| {
+                let mut ps = PagerState::new().unwrap();
+                ps.cols = 15;
+                ps.line_numbers = line_numbers;
+                // Wrapping off, so the scan has the longest line to find
+                ps.screen.line_wrapping = false;
+                #[cfg(feature = "search")]
+                {
+                    ps.search_state.search_term = regex::Regex::new("li(ne)|wrap").ok();
+                }
+                ps.data_source = Box::new(source.clone());
+                ps.reformat_display();
+                ps
+            };
+            let mut ps = new_state(&source);
 
             let mut state = 7_u64;
             for step in 0..300 {
@@ -1867,82 +1678,46 @@ mod tests {
                     ps.refresh_from_source();
                     ps.finish_scan();
                 }
-                // Read the rows now and then so the window caches have something to drop
-                if step % 7 == 0 {
-                    ps.ensure_rows(0, 8);
-                }
 
-                let fresh = full_rescan(&ps, &source);
-                assert_eq!(ps.screen.row_count, fresh.screen.row_count, "step {step}");
-                assert_eq!(ps.screen.line_count, fresh.screen.line_count);
-                assert_eq!(ps.screen.unterminated, fresh.screen.unterminated);
+                let fresh = new_state(&source);
+                assert_eq!(ps.screen.line_count, fresh.screen.line_count, "step {step}");
+                assert_eq!(ps.screen.tail_line, fresh.screen.tail_line);
                 assert_eq!(ps.screen.max_line_length, fresh.screen.max_line_length);
+                #[cfg(feature = "search")]
+                assert_eq!(
+                    ps.search_state.search_idx, fresh.search_state.search_idx,
+                    "step {step}"
+                );
                 assert_eq!(ps.all_rows(), fresh.all_rows(), "step {step}");
             }
         }
     }
 
     #[test]
-    fn refresh_only_drops_rows_it_changed() {
-        let source = std::sync::Arc::new(Mutex::new(numbered_source(1000)));
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(source.clone());
-        ps.reformat_display();
-        ps.ensure_rows(0, 9);
-
-        // New lines far below the cached rows leave them alone
-        source.lock().append("new line\n");
-        assert!(ps.source_changed(ps.data_source.as_ref()));
-        ps.refresh_from_source();
-        ps.finish_scan();
-        assert_eq!(ps.screen.formatted_lines_count(), 1001);
-        assert_eq!(ps.screen.row(0), Some("line 0"));
-
-        // More whole lines don't touch rows that are already formatted
-        ps.ensure_rows(995, 1001);
-        source.lock().append("par");
-        ps.refresh_from_source();
-        ps.finish_scan();
-        assert_eq!(ps.screen.row(995), Some("line 995"));
-
-        // The open last line is the only row that can change, and the window holding it is
-        // dropped when it does
-        ps.ensure_rows(995, 1002);
-        assert_eq!(ps.screen.row(1001), Some("par"));
-        source.lock().append("tial\n");
-        assert!(ps.source_changed(ps.data_source.as_ref()));
-        ps.refresh_from_source();
-        ps.finish_scan();
-        assert_eq!(ps.screen.row(995), None);
-        ps.ensure_rows(995, 1002);
-        assert_eq!(ps.screen.row(1001), Some("partial"));
-    }
-
-    #[test]
     fn refresh_falls_back_to_a_full_scan_when_the_source_shrinks() {
-        let source = std::sync::Arc::new(Mutex::new(numbered_source(50)));
+        let source = Arc::new(Mutex::new(numbered_source(50)));
         let mut ps = PagerState::new().unwrap();
+        ps.screen.line_wrapping = false;
         ps.data_source = Box::new(source.clone());
         ps.reformat_display();
+        assert_eq!(ps.screen.max_line_length, "line 49".len());
 
         source.lock().replace("only\n");
         ps.refresh_from_source();
         ps.finish_scan();
         assert_eq!(ps.all_rows(), ["only"]);
         assert_eq!(ps.screen.line_count, 1);
+        assert_eq!(ps.screen.max_line_length, "only".len());
     }
 
     #[test]
     fn source_changed_tracks_appends() {
-        use parking_lot::Mutex;
-        use std::sync::Arc;
-
         let mut ps = PagerState::new().unwrap();
         // The shared Arc<Mutex<InMemorySource>> pattern a dynamic feed uses
         let source = Arc::new(Mutex::new(InMemorySource::new()));
         ps.data_source = Box::new(source.clone());
 
-        // Nothing formatted yet: any append is a line-count change
+        // Nothing scanned yet: any append is a line-count change
         assert!(!ps.source_changed(ps.data_source.as_ref()));
         source.lock().append("abc\n");
         assert!(ps.source_changed(ps.data_source.as_ref()));
@@ -1976,7 +1751,7 @@ mod tests {
         assert!(ps.source_changed(ps.data_source.as_ref()));
         ps.refresh_from_source();
         ps.finish_scan();
-        assert_eq!(ps.screen.unterminated, 0);
+        assert!(ps.screen.tail_line.is_none());
 
         // A complete source short-circuits the check
         source.lock().finish();

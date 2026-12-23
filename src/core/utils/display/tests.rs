@@ -1,6 +1,6 @@
 #![allow(clippy::shadow_unrelated)]
 #![allow(clippy::cast_possible_truncation)]
-use super::{draw_for_change, draw_full, write_from_pagerstate, write_prompt};
+use super::{draw_full, draw_scroll, write_from_pagerstate, write_prompt};
 use crate::{LineNumbers, PagerState, source::InMemorySource};
 use std::fmt::Write;
 
@@ -27,10 +27,10 @@ fn short_no_line_numbers() {
         "\rA line\n\rAnother line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 
     let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark += 1;
+    pager.set_mark(pager.mark() + 1);
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
@@ -40,7 +40,7 @@ fn short_no_line_numbers() {
         "\rA line\n\rAnother line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 }
 
 #[test]
@@ -61,14 +61,14 @@ fn long_no_line_numbers() {
         "\rA line\n\rAnother line\n\rThird line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 
     // This ensures that asking for a position other than 0 works.
     let mut out = Vec::with_capacity(lines.len());
     pager.data_source = Box::new(InMemorySource::from(
         "Another line\nThird line\nFourth line\nFifth line\n",
     ));
-    pager.upper_mark = 1;
+    pager.set_mark(1);
     pager.reformat_display();
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
@@ -77,12 +77,12 @@ fn long_no_line_numbers() {
         "\rThird line\n\rFourth line\n\rFifth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 1);
+    assert_eq!(pager.mark(), 1);
 
     // This test ensures that as much text as possible will be displayed, even
     // when less is asked for.
     let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 2;
+    pager.set_mark(2);
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
@@ -90,7 +90,7 @@ fn long_no_line_numbers() {
         "\rThird line\n\rFourth line\n\rFifth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 1);
+    assert_eq!(pager.mark(), 1);
 }
 
 #[test]
@@ -109,10 +109,10 @@ fn short_with_line_numbers() {
         "\r     1. A line\n\r     2. Another line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 
     let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
+    pager.set_mark(1);
     pager.line_numbers = LineNumbers::AlwaysOn;
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
@@ -123,7 +123,7 @@ fn short_with_line_numbers() {
         "\r     1. A line\n\r     2. Another line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 }
 
 #[test]
@@ -144,11 +144,11 @@ fn long_with_line_numbers() {
         "\r     1. A line\n\r     2. Another line\n\r     3. Third line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 0);
+    assert_eq!(pager.mark(), 0);
 
     // This ensures that asking for a position other than 0 works.
     let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 1;
+    pager.set_mark(1);
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
@@ -156,12 +156,12 @@ fn long_with_line_numbers() {
         "\r     2. Another line\n\r     3. Third line\n\r     4. Fourth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 1);
+    assert_eq!(pager.mark(), 1);
 
     // This test ensures that as much text as possible will be displayed, even
     // when less is asked for.
     let mut out = Vec::with_capacity(lines.len());
-    pager.upper_mark = 2;
+    pager.set_mark(2);
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
@@ -169,7 +169,7 @@ fn long_with_line_numbers() {
         "\r     2. Another line\n\r     3. Third line\n\r     4. Fourth line\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 1);
+    assert_eq!(pager.mark(), 1);
 }
 
 #[test]
@@ -184,11 +184,11 @@ fn big_line_numbers_are_padded() {
 
     let mut out = Vec::with_capacity(lines.len());
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 95;
     pager.rows = 11;
     pager.data_source = Box::new(InMemorySource::from(lines));
     pager.line_numbers = LineNumbers::AlwaysOn;
     pager.reformat_display();
+    pager.set_mark(95);
 
     assert!(write_from_pagerstate(&mut out, &mut pager).is_ok());
 
@@ -198,7 +198,7 @@ fn big_line_numbers_are_padded() {
          L99\n\r     101. L100\n\r     102. L101\n\r     103. L102\n\r     104. L103\n\r     105. L104\n",
         String::from_utf8(out).expect("Should have written valid UTF-8")
     );
-    assert_eq!(pager.upper_mark, 95);
+    assert_eq!(pager.mark(), 95);
 }
 
 #[test]
@@ -212,9 +212,9 @@ fn draw_wrapping_line_numbers() {
     let mut pager = PagerState::new().unwrap();
     pager.data_source = Box::new(InMemorySource::from(lines));
     pager.cols = 30;
-    pager.upper_mark = 2;
     pager.line_numbers = LineNumbers::Enabled;
     pager.reformat_display();
+    pager.set_mark(2);
 
     assert!(draw_full(&mut out, &mut pager).is_ok());
 
@@ -240,10 +240,10 @@ fn frozen_lines_stay_at_top_while_scrolling() {
     let rendered = String::from_utf8(out).expect("Should have written valid UTF-8");
     assert!(rendered.starts_with("\rline 00\n\rline 01\n"));
     // upper_mark is clamped to the frozen region so the header is not scrolled away
-    assert_eq!(pager.upper_mark, 2);
+    assert_eq!(pager.mark(), 2);
 
     // After scrolling down the two frozen header rows must still be rendered first.
-    pager.upper_mark = 6;
+    pager.set_mark(6);
     let mut out = Vec::new();
     write_from_pagerstate(&mut out, &mut pager).unwrap();
     let rendered = String::from_utf8(out).expect("Should have written valid UTF-8");
@@ -267,7 +267,7 @@ fn frozen_header_is_capped_to_viewport() {
     assert_eq!(pager.frozen_rows(), 5);
     assert_eq!(pager.content_rows(), 0);
 
-    pager.upper_mark = 100;
+    pager.set_mark(100);
     let mut out = Vec::new();
     write_from_pagerstate(&mut out, &mut pager).unwrap();
     let rendered = String::from_utf8(out).expect("Should have written valid UTF-8");
@@ -275,7 +275,7 @@ fn frozen_header_is_capped_to_viewport() {
     assert_eq!(lines.len(), 5);
     assert_eq!(lines[0], "\rline 00");
     assert_eq!(lines[4], "\rline 04");
-    assert_eq!(pager.upper_mark, 20);
+    assert_eq!(pager.mark(), 19);
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn frozen_wrapped_logical_lines_stay_together() {
 }
 
 #[test]
-fn frozen_draw_for_change_skips_unchanged_upper_mark() {
+fn frozen_scroll_draw_skips_an_unchanged_view() {
     let mut pager = PagerState::new().unwrap();
     pager.data_source = Box::new((0..20).fold(InMemorySource::new(), |mut s, i| {
         let _ = writeln!(s, "line {i:02}");
@@ -303,21 +303,22 @@ fn frozen_draw_for_change_skips_unchanged_upper_mark() {
     }));
     pager.reformat_display();
     pager.frozen_lines = 2;
-    pager.upper_mark = 2;
+    pager.settle_view();
+    assert_eq!(pager.mark(), 2);
 
     let mut out = Vec::new();
-    let mut mark = 2;
-    draw_for_change(&mut out, &mut pager, &mut mark).unwrap();
+    let (moved, _) = pager.scroll_view(0);
+    draw_scroll(&mut out, &mut pager, moved).unwrap();
     assert_eq!(out.len(), 0);
 
-    mark = 3;
-    draw_for_change(&mut out, &mut pager, &mut mark).unwrap();
+    let (moved, _) = pager.scroll_view(1);
+    draw_scroll(&mut out, &mut pager, moved).unwrap();
     assert_ne!(out.len(), 0);
-    assert_eq!(pager.upper_mark, 3);
+    assert_eq!(pager.mark(), 3);
 }
 
-mod draw_for_change_tests {
-    use super::{draw_for_change, write_prompt};
+mod draw_scroll_tests {
+    use super::{draw_full, draw_scroll, write_prompt};
     use crate::source::InMemorySource;
     use crate::state::PagerState;
     use crossterm::{
@@ -336,17 +337,23 @@ mod draw_for_change_tests {
             l
         };
         let mut ps = PagerState::new().unwrap();
-        ps.upper_mark = 0;
         ps.data_source = Box::new(InMemorySource::from(lines));
         ps.reformat_display();
         ps.format_prompt();
         ps
     }
 
+    /// Scroll the view by `by` rows and draw the change
+    fn scroll_and_draw(ps: &mut PagerState, by: isize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(100);
+        let (moved, _) = ps.scroll_view(by);
+        draw_scroll(&mut out, ps, moved).unwrap();
+        out
+    }
+
     #[test]
     fn small_scrolldown() {
         let mut ps = create_pager_state();
-        let mut out = Vec::with_capacity(100);
 
         let mut res = Vec::new();
         write!(
@@ -362,33 +369,22 @@ mod draw_for_change_tests {
         }
         write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
 
-        draw_for_change(&mut out, &mut ps, &mut 3).unwrap();
-
-        assert_eq!(out, res);
+        assert_eq!(scroll_and_draw(&mut ps, 3), res);
+        assert_eq!(ps.mark(), 3);
     }
 
     #[test]
-    fn large_scrolldown() {
+    fn a_screenful_or_more_redraws_everything() {
         let mut ps = create_pager_state();
-        let mut out = Vec::with_capacity(100);
+        let out = scroll_and_draw(&mut ps, 50);
 
+        let mut expected = create_pager_state();
+        expected.set_mark(50);
         let mut res = Vec::new();
-        write!(
-            res,
-            "{}{}{}",
-            ScrollUp(9),
-            MoveTo(0, 0),
-            Clear(ClearType::CurrentLine)
-        )
-        .unwrap();
-        for line in &ps.all_rows()[50..59] {
-            writeln!(res, "\r{line}").unwrap();
-        }
-        write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
-
-        draw_for_change(&mut out, &mut ps, &mut 50).unwrap();
+        draw_full(&mut res, &mut expected).unwrap();
 
         assert_eq!(out, res);
+        assert_eq!(ps.mark(), 50);
     }
 
     #[test]
@@ -397,32 +393,24 @@ mod draw_for_change_tests {
         // Fewer rows than the terminal has: there is nothing to scroll
         ps.data_source = Box::new(InMemorySource::from("L0\nL1\nL2\nL3\nL4\n"));
         ps.reformat_display();
-        let mut out = Vec::with_capacity(100);
-        let mut new_upper_mark = 10;
 
-        let res = Vec::new();
-
-        draw_for_change(&mut out, &mut ps, &mut new_upper_mark).unwrap();
-
-        assert_eq!(out, res);
+        assert_eq!(scroll_and_draw(&mut ps, 10), Vec::<u8>::new());
     }
 
     #[test]
-    fn large_scrollup() {
+    fn small_scrollup() {
         let mut ps = create_pager_state();
-        let mut out = Vec::with_capacity(100);
-        ps.upper_mark = 80;
+        ps.set_mark(80);
 
         let mut res = Vec::new();
-        write!(res, "{}{}", ScrollDown(9), MoveTo(0, 0)).unwrap();
-        for line in &ps.all_rows()[20..29] {
+        write!(res, "{}{}", ScrollDown(2), MoveTo(0, 0)).unwrap();
+        for line in &ps.all_rows()[78..80] {
             writeln!(res, "\r{line}").unwrap();
         }
         write_prompt(&mut res, &ps.displayed_prompt, ps.rows as u16).unwrap();
 
-        draw_for_change(&mut out, &mut ps, &mut 20).unwrap();
-
-        assert_eq!(out, res);
+        assert_eq!(scroll_and_draw(&mut ps, -2), res);
+        assert_eq!(ps.mark(), 78);
     }
 }
 

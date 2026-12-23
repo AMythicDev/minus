@@ -4,6 +4,27 @@ This file documents all changes made to the project and is updated before each r
 ## Unreleased
 ### Added
 * Add `Pager::set_frozen_lines` to keep the first `n` lines (e.g. a header) fixed while the rest of the output scrolls beneath them.
+* Add the `DataSource` trait and `InMemorySource` / `FileSource`: minus reads the text lazily from a source instead of keeping its own copy,
+  so memory no longer grows with the size of the input. `Pager::set_data_source` replaces `set_text`, `push_str` and `fmt::Write for Pager`.
+* Add `ViewCursor`, a position in the text as a line and a row inside it, and `PagerState::view`.
+* Add `InputEvent::Scroll`, `InputEvent::GoToLine` and `InputEvent::GoToEnd`.
+
+### Changed (breaking)
+* The view is a `ViewCursor`, not an absolute display row, so opening a file, `G`, `<n>G`, scrolling and resizing no longer wait for the
+  whole text to be read and wrapped. `PagerState::upper_mark` and `InputEvent::UpdateUpperMark` are removed; custom input classifiers
+  should use `InputEvent::Scroll(isize)`, `GoToLine(usize)` and `GoToEnd`.
+* `Selection` holds a `ViewCursor` instead of `absolute_row`.
+* `IncrementalSearchOpts::initial_upper_mark` and `lines_to_row_map` are replaced by `initial_view`.
+* The search match counter shows `n/?` until the background pass has seen the whole text. While it runs, `n` / `p` only see the matches found so far.
+* `1G` now goes to line 1 (it went to the bottom).
+
+### Removed
+* `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.
+
+### Performance
+* A search on a large, wrapped text finds its first match about 5x faster, because lines that cannot match are no longer wrapped, and the
+  pager stays responsive while it scans.
+* Scans run in short slices between keypresses, and nothing is scanned at all while wrapping is on and no search is active.
 
 ## v5.8.0 [2026-09-19]
 ### Added

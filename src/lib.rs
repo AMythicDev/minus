@@ -228,6 +228,7 @@ pub use minus_core::RunMode;
 #[cfg(feature = "search")]
 pub use search::SearchMode;
 
+pub use cursor::ViewCursor;
 pub use error::MinusError;
 pub use pager::Pager;
 pub use sink::OutputSink;

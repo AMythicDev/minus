@@ -21,6 +21,8 @@ use crate::{
     },
 };
 
+#[cfg(feature = "dynamic_output")]
+use super::commands::IoCommand;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use crossterm::event;
 use std::{
@@ -33,9 +35,12 @@ use std::{
 
 #[cfg(feature = "search")]
 use parking_lot::Condvar;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
+#[cfg(feature = "dynamic_output")]
+use parking_lot::MutexGuard;
 
-use super::{CommandQueue, RUNMODE, utils::display::draw_for_change};
+use super::{CommandQueue, RUNMODE};
+#[cfg(feature = "dynamic_output")]
 use crate::state::SCAN_SLICE;
 
 /// The main entry point of minus
@@ -86,20 +91,6 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
     #[allow(unused_mut)]
     let mut ps = crate::state::PagerState::generate_initial_state(&pager.rx)?;
     *super::RUNMODE.lock() = rm;
-    #[cfg(feature = "static_output")]
-    let is_static = rm == RunMode::Static;
-    #[cfg(not(feature = "static_output"))]
-    let is_static = false;
-    if is_static {
-        // Static output is written once, so the whole text has to be laid out
-        ps.finish_scan();
-    } else if ps.follow_output {
-        // Following starts at the end, which is a row the scan has to find
-        ps.step_scan(Some(SCAN_SLICE), &mut CommandQueue::new_zero());
-    } else {
-        // The first screen is read straight from the source: no wait for the scan
-        ps.cursor = Some(crate::cursor::ViewCursor::TOP);
-    }
     ps.run_hooks(Hook::PrePagerStart);
 
     let output_sink = ps.output_sink.clone();
@@ -122,12 +113,16 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         }
         // If number of lines of text is less than available rows, write everything and quit
         // unless run_no_overflow is set to true
-        if ps.screen.formatted_lines_count() <= ps.rows && !ps.run_no_overflow {
-            let row_count = ps.screen.row_count;
-            ps.ensure_rows(0, row_count);
-            let rows: Vec<&str> = (0..row_count)
-                .filter_map(|row| ps.screen.row(row))
-                .collect();
+        let rows: Vec<String> = crate::screen::rows_from(
+            ps.data_source.as_ref(),
+            &ps.layout(),
+            crate::ViewCursor::TOP,
+            ps.rows + 1,
+        )
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+        if rows.len() <= ps.rows && !ps.run_no_overflow {
             write_raw_lines(&mut *out, &rows, Some("\r"))?;
             drop(out);
             ps.exit();
@@ -244,14 +239,11 @@ fn start_reactor(
 
     {
         let mut p = ps.lock();
-        let mut out_lock = output_sink.lock();
-
-        draw_full(&mut *out_lock, &mut p)?;
-        p.run_hooks(Hook::PostPagerStart);
-
         if p.follow_output {
-            draw_for_change(&mut *out_lock, &mut p, &mut (usize::MAX - 1))?;
+            p.go_to_end();
         }
+        draw_full(&mut *output_sink.lock(), &mut p)?;
+        p.run_hooks(Hook::PostPagerStart);
     }
 
     let run_mode = *RUNMODE.lock();
@@ -301,6 +293,10 @@ fn start_reactor(
                 } else if p.source_changed(p.data_source.as_ref()) {
                     // The source differs from what minus has formatted: rescan what changed
                     p.refresh_from_source();
+                    if p.follow_output && p.go_to_end() {
+                        p.run_hooks(Hook::EofReached);
+                    }
+                    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 }
             }
             if p.scan_job.is_some() {

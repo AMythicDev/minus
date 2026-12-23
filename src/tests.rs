@@ -303,21 +303,15 @@ mod output_sink {
 }
 
 mod selection_copy {
-    use crate::state::{PagerState, Selection};
+    use crate::state::PagerState;
 
     fn copy(text: &str, cols: usize, a: (usize, usize), b: (usize, usize)) -> String {
         let mut ps = PagerState::new().unwrap();
         ps.cols = cols;
         ps.data_source = Box::new(crate::source::InMemorySource::from(text));
         ps.reformat_display();
-        ps.selection_anchor = Some(Selection {
-            absolute_row: a.0,
-            col: a.1,
-        });
-        ps.selection = Some(Selection {
-            absolute_row: b.0,
-            col: b.1,
-        });
+        ps.selection_anchor = Some(ps.sel(a.0, a.1));
+        ps.selection = Some(ps.sel(b.0, b.1));
         ps.extract_selection().unwrap()
     }
 
@@ -357,14 +351,8 @@ mod selection_copy {
         ps.reformat_display();
         let rows = ps.all_rows().len();
         assert!(rows > 1, "line should wrap: {:?}", ps.all_rows());
-        ps.selection_anchor = Some(Selection {
-            absolute_row: rows - 1,
-            col: 0,
-        });
-        ps.selection = Some(Selection {
-            absolute_row: rows - 1,
-            col: 2,
-        });
+        ps.selection_anchor = Some(ps.sel(rows - 1, 0));
+        ps.selection = Some(ps.sel(rows - 1, 2));
         assert_eq!(ps.extract_selection().unwrap(), "ccc");
     }
 

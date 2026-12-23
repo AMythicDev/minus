@@ -19,7 +19,8 @@ use crate::search::SearchOpts;
 pub enum IoCommand {
     RedrawPrompt,
     RedrawDisplay,
-    SetUpperMark(usize),
+    /// The view scrolled by this many rows (negative is up): draw the change
+    ScrollDraw(isize),
     #[cfg(feature = "search")]
     FetchSearchQuery,
 }

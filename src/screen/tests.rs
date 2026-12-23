@@ -1,8 +1,7 @@
 mod scan {
-    use crate::LineNumbers;
-    use crate::minus_core::utils::LinesRowMap;
-    use crate::screen::{RowLayout, ScanStats, format_row_range, scan_lines};
+    use crate::screen::{RowLayout, ScanStats, rows_from, scan_range};
     use crate::source::{DataSource, InMemorySource};
+    use crate::{LineNumbers, ViewCursor};
 
     const TEXT: &str = "short\n\
         This is a quite lengthy line that wraps\n\
@@ -25,30 +24,30 @@ mod scan {
         )
     }
 
-    fn full_scan(source: &dyn DataSource, layout: &RowLayout<'_>) -> (LinesRowMap, ScanStats) {
-        let mut map = LinesRowMap::new();
-        let mut stats = ScanStats::default();
-        scan_lines(source, layout, 0, 0, &mut map, &mut stats);
-        (map, stats)
-    }
-
-    /// The first row of every line, as the map reports it
-    fn starts(source: &dyn DataSource, layout: &RowLayout<'_>, map: &LinesRowMap) -> Vec<usize> {
-        (0..layout.line_count)
-            .map(|line| map.row_of_line(source, layout, line).unwrap())
-            .collect()
+    fn all_rows(source: &dyn DataSource, layout: &RowLayout<'_>) -> Vec<(ViewCursor, String)> {
+        rows_from(source, layout, ViewCursor::TOP, usize::MAX)
     }
 
     #[test]
-    fn counts_rows_of_wrapped_lines() {
+    fn rows_know_the_line_they_belong_to() {
         let source = InMemorySource::from(TEXT);
         let layout = layout(&source, 20, LineNumbers::Disabled);
-        let (map, stats) = full_scan(&source, &layout);
+        let rows = all_rows(&source, &layout);
 
-        assert_eq!(starts(&source, &layout, &map), [0, 1, 4, 5, 8]);
-        assert_eq!(stats.row_count, 10);
+        assert_eq!(rows.len(), 10);
+        let starts: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (at, _))| at.row == 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts, [0, 1, 4, 5, 8]);
+        assert_eq!(rows[2].0, ViewCursor { line: 1, row: 1 });
+
+        let mut seen = ScanStats::default();
+        scan_range(&source, &layout, 0, layout.line_count, &mut seen);
         assert_eq!(
-            stats.max_line_length,
+            seen.max_line_length,
             "▲▼ multibyte characters also wrap when they have to".len()
         );
     }
@@ -57,83 +56,38 @@ mod scan {
     fn empty_source_has_no_rows() {
         let source = InMemorySource::new();
         let layout = layout(&source, 20, LineNumbers::Disabled);
-        let (map, stats) = full_scan(&source, &layout);
-        assert_eq!(map.row_of_line(&source, &layout, 0), None);
-        assert_eq!(map.line_of_row(&source, &layout, 0), None);
-        assert_eq!(stats.row_count, 0);
-        assert_eq!(
-            format_row_range(&source, &layout, &map, 0, 0..10),
-            Vec::<String>::new()
-        );
+        assert_eq!(all_rows(&source, &layout), []);
+        let mut stats = ScanStats::default();
+        scan_range(&source, &layout, 0, 5, &mut stats);
+        assert_eq!(stats.max_line_length, 0);
     }
 
     #[test]
-    fn any_row_range_matches_the_full_format() {
-        for line_numbers in [LineNumbers::Disabled, LineNumbers::AlwaysOn] {
-            let source = InMemorySource::from(TEXT);
-            let layout = layout(&source, 20, line_numbers);
-            let (map, stats) = full_scan(&source, &layout);
-            let all = format_row_range(&source, &layout, &map, stats.row_count, 0..usize::MAX);
-            assert_eq!(all.len(), stats.row_count);
+    fn a_scan_in_pieces_and_any_order_equals_one_pass() {
+        let source = InMemorySource::from(TEXT);
+        let layout = layout(&source, 20, LineNumbers::Disabled);
+        let mut whole = ScanStats::default();
+        scan_range(&source, &layout, 0, 5, &mut whole);
 
-            for start in 0..=stats.row_count {
-                for end in start..=stats.row_count + 2 {
-                    let part =
-                        format_row_range(&source, &layout, &map, stats.row_count, start..end);
-                    assert_eq!(part, all[start..end.min(stats.row_count)], "{start}..{end}");
-                }
-            }
-        }
+        let mut pieces = ScanStats::default();
+        scan_range(&source, &layout, 3, 5, &mut pieces);
+        scan_range(&source, &layout, 0, 3, &mut pieces);
+        assert_eq!(pieces.max_line_length, whole.max_line_length);
     }
 
     #[test]
     fn line_numbers_are_written_on_the_first_row_of_a_line() {
         let source = InMemorySource::from("aaaa bbbb cccc\nd\n");
         let layout = layout(&source, 14, LineNumbers::AlwaysOn);
-        let (map, stats) = full_scan(&source, &layout);
-        let rows = format_row_range(&source, &layout, &map, stats.row_count, 0..stats.row_count);
+        let rows: Vec<String> = all_rows(&source, &layout)
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect();
 
         assert!(rows.len() > 2, "the first line should wrap: {rows:?}");
         assert!(rows[0].contains("1."));
         assert!(!rows[1].contains("2."), "continuation rows carry no number");
         assert!(rows.last().unwrap().contains("2."));
-    }
-
-    #[test]
-    fn rescanning_the_tail_matches_a_full_scan() {
-        // The unterminated last line grows, then new lines follow
-        let chunks = [
-            "one\ntwo wraps around here",
-            " and keeps going\n",
-            "three\nfour",
-        ];
-        let mut source = InMemorySource::new();
-        let mut map = LinesRowMap::new();
-        let mut stats = ScanStats::default();
-        let mut scanned = 0;
-        let mut tail_open = false;
-
-        for chunk in chunks {
-            source.append(chunk);
-            let layout = layout(&source, 12, LineNumbers::Disabled);
-            let (from, from_row) = if tail_open {
-                (scanned - 1, stats.last_line_row)
-            } else {
-                (scanned, stats.row_count)
-            };
-            scan_lines(&source, &layout, from, from_row, &mut map, &mut stats);
-            scanned = source.line_count();
-            tail_open = !source.last_line_terminated();
-
-            let (full_map, full_stats) = full_scan(&source, &layout);
-            assert_eq!(
-                starts(&source, &layout, &map),
-                starts(&source, &layout, &full_map),
-                "after {chunk:?}"
-            );
-            assert_eq!(stats.row_count, full_stats.row_count);
-            assert_eq!(stats.max_line_length, full_stats.max_line_length);
-        }
     }
 
     /// Lines that are hard on width calculations: whitespace, tabs, escape sequences, wide and
@@ -232,7 +186,7 @@ mod scan {
     }
 
     #[test]
-    fn scanning_with_the_shortcut_counts_the_rows_wrapping_gives() {
+    fn row_spans_agree_with_the_rows_that_are_drawn() {
         use crate::screen::format_line;
 
         let lines = awkward_lines();
@@ -247,154 +201,93 @@ mod scan {
                     #[cfg(feature = "search")]
                     None,
                 );
-                let (map, stats) = full_scan(&source, &layout);
-
                 let digits = crate::minus_core::utils::digits(source.line_count());
-                let mut row = 0;
+                let rows = all_rows(&source, &layout);
+                let mut at = 0;
                 for (idx, line) in lines.iter().enumerate() {
-                    assert_eq!(map.row_of_line(&source, &layout, idx), Some(row));
-                    row += format_line(line, digits, idx, line_numbers, cols, true).count();
+                    let span = format_line(line, digits, idx, line_numbers, cols, true).count();
+                    assert_eq!(rows[at].0, ViewCursor { line: idx, row: 0 });
+                    assert_eq!(layout.row_span(line, idx), span);
+                    at += span;
                 }
-                assert_eq!(stats.row_count, row, "{cols} cols");
+                assert_eq!(rows.len(), at, "{cols} cols");
             }
-        }
-    }
-
-    /// Text with far more lines than one checkpoint stride, wrapping to 1 to 4 rows
-    fn long_text(lines: usize) -> String {
-        let mut text = String::new();
-        for i in 0..lines {
-            text.push_str(&"word ".repeat(i * 7 % 4 * 3 + usize::from(i % 5 == 0)));
-            text.push('\n');
-        }
-        text
-    }
-
-    #[test]
-    fn lookups_agree_with_a_dense_row_list_across_checkpoints() {
-        let text = long_text(3 * 1024 + 300);
-        let source = InMemorySource::from(text.as_str());
-
-        for wrapping in [true, false] {
-            let layout = RowLayout::new(
-                LineNumbers::Disabled,
-                16,
-                wrapping,
-                source.line_count(),
-                #[cfg(feature = "search")]
-                None,
-            );
-            let (map, stats) = full_scan(&source, &layout);
-
-            // The dense reference: the first row of every line, counted line by line
-            let mut dense = Vec::new();
-            let mut row = 0;
-            for idx in 0..source.line_count() {
-                dense.push(row);
-                row += layout.row_span(&source.line(idx).unwrap(), idx);
-            }
-            assert_eq!(row, stats.row_count);
-            assert_eq!(wrapping, row > source.line_count(), "wrapping spans rows");
-
-            // Every lookup re-wraps up to a stride of lines, so check the lines around the
-            // checkpoints and a sample of the rest
-            let sampled = |line: &usize| line.is_multiple_of(37) || (line + 1) % 1024 <= 2;
-            for (line, &first_row) in dense.iter().enumerate().filter(|(line, _)| sampled(line)) {
-                assert_eq!(map.row_of_line(&source, &layout, line), Some(first_row));
-                // The first and last row of the line both resolve to it
-                assert_eq!(map.line_of_row(&source, &layout, first_row), Some(line));
-                let next = dense.get(line + 1).copied().unwrap_or(stats.row_count);
-                assert_eq!(map.line_of_row(&source, &layout, next - 1), Some(line));
-                assert_eq!(
-                    map.locate_row(&source, &layout, next - 1),
-                    Some((line, first_row))
-                );
-            }
-            assert_eq!(map.row_of_line(&source, &layout, source.line_count()), None);
-            // Rows past the end belong to the last line
-            assert_eq!(
-                map.line_of_row(&source, &layout, stats.row_count + 50),
-                Some(source.line_count() - 1)
-            );
-        }
-    }
-
-    #[test]
-    fn only_every_stride_th_line_is_remembered() {
-        let source = InMemorySource::from(long_text(5000).as_str());
-        let wrapped = RowLayout::new(
-            LineNumbers::Disabled,
-            16,
-            true,
-            source.line_count(),
-            #[cfg(feature = "search")]
-            None,
-        );
-        let (map, _) = full_scan(&source, &wrapped);
-        // Lines 0, 1024, 2048, 3072 and 4096
-        assert_eq!(map.checkpoints(), 5);
-
-        // Truncating at a checkpoint drops it, one line past it keeps it
-        let (mut kept, _) = full_scan(&source, &wrapped);
-        kept.truncate(2049);
-        assert_eq!(kept.checkpoints(), 3);
-        let mut map = map;
-        map.truncate(2048);
-        assert_eq!(map.checkpoints(), 2);
-    }
-
-    #[test]
-    fn row_formatting_uses_the_nearest_checkpoint() {
-        let source = InMemorySource::from(long_text(3000).as_str());
-        let layout = layout(&source, 16, LineNumbers::AlwaysOn);
-        let (map, stats) = full_scan(&source, &layout);
-        let all = format_row_range(&source, &layout, &map, stats.row_count, 0..stats.row_count);
-        assert_eq!(all.len(), stats.row_count);
-
-        // Ranges that start in, before and after later checkpoints
-        for start in [0, 1, 2_500, stats.row_count / 2, stats.row_count - 5] {
-            let part = format_row_range(&source, &layout, &map, stats.row_count, start..start + 40);
-            let end = (start + 40).min(stats.row_count);
-            assert_eq!(part, all[start..end], "from row {start}");
         }
     }
 
     #[cfg(feature = "search")]
     #[test]
-    fn search_rows_are_found_during_the_scan_and_dropped_on_rescan() {
+    fn skipping_lines_that_cannot_match_changes_no_result() {
+        use crate::screen::format_line;
         use regex::Regex;
 
-        let term = Regex::new("wra+p").unwrap();
-        let mut source = InMemorySource::from("no\nthis wraps around quite a bit\nnope");
-        let layout_for = |source: &InMemorySource| {
-            RowLayout::new(
+        let source = InMemorySource::from(
+            "this wraps around quite a bit\nwrap me\n\x1b[31mred wrap\x1b[0m here and there\n\
+             a b c d e f g h i j k l m n o p\nbit\n",
+        );
+        for pattern in [
+            "wra+p",
+            "^this",
+            "bit$",
+            r"\bbit",
+            r"\Bound",
+            "(?i)AROUND",
+            "31m",
+            "x|y",
+        ] {
+            let term = Regex::new(pattern).unwrap();
+            let layout = RowLayout::new(
                 LineNumbers::Disabled,
                 12,
                 true,
                 source.line_count(),
                 Some(&term),
-            )
-        };
+            );
+            let mut stats = ScanStats::default();
+            scan_range(&source, &layout, 0, source.line_count(), &mut stats);
 
-        let layout = layout_for(&source);
-        let (mut map, mut stats) = full_scan(&source, &layout);
-        assert_eq!(stats.search_idx.iter().copied().collect::<Vec<_>>(), [1]);
+            // The rows that match when every line is wrapped
+            let mut want = std::collections::BTreeSet::new();
+            for idx in 0..source.line_count() {
+                let line = source.line(idx).unwrap();
+                for (row, text) in
+                    format_line(&line, 1, idx, LineNumbers::Disabled, 12, true).enumerate()
+                {
+                    if term.is_match(&text.to_string()) {
+                        want.insert(ViewCursor { line: idx, row });
+                    }
+                }
+            }
+            assert_eq!(stats.search_idx, want, "{pattern}");
+        }
+    }
 
-        // The unterminated last line grows into a match: the rescan from it adds the row
-        // and keeps the earlier one
-        source.append(" and it wraps too\n");
-        let layout = layout_for(&source);
-        scan_lines(
-            &source,
-            &layout,
-            2,
-            stats.last_line_row,
-            &mut map,
-            &mut stats,
+    #[cfg(feature = "search")]
+    #[test]
+    fn matching_rows_are_found_by_the_scan() {
+        use regex::Regex;
+
+        let term = Regex::new("wra+p").unwrap();
+        let source = InMemorySource::from("no\nthis wraps around quite a bit\nnope\nwrap\n");
+        let layout = RowLayout::new(
+            LineNumbers::Disabled,
+            12,
+            true,
+            source.line_count(),
+            Some(&term),
         );
-        let (_, full_stats) = full_scan(&source, &layout);
-        assert_eq!(stats.search_idx, full_stats.search_idx);
-        assert!(stats.search_idx.len() >= 2);
+
+        let mut stats = ScanStats::default();
+        scan_range(&source, &layout, 0, 4, &mut stats);
+        // Each row is matched on its own text, and it is the row that is the match
+        let found: Vec<ViewCursor> = stats.search_idx.iter().copied().collect();
+        assert_eq!(
+            found,
+            [
+                ViewCursor { line: 1, row: 0 },
+                ViewCursor { line: 3, row: 0 }
+            ]
+        );
     }
 }
 
@@ -419,19 +312,19 @@ mod source_appends {
     #[test]
     fn merged_appends_track_unterminated() {
         let ps = state_with_source(80, &["This is a line. ", "This is another line"]);
-        assert_eq!(1, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_some());
     }
 
     #[test]
     fn merged_appends_terminated_by_newline() {
         let ps = state_with_source(80, &["This is a line. ", "This is another line\n"]);
-        assert_eq!(0, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_none());
     }
 
     #[test]
     fn clean_appends_are_not_unterminated() {
         let ps = state_with_source(80, &["This is a line\n", "This is another line\n"]);
-        assert_eq!(0, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_none());
     }
 
     #[test]
@@ -443,7 +336,7 @@ mod source_appends {
                 "This is another line\n",
             ],
         );
-        assert_eq!(0, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_none());
     }
 
     #[test]
@@ -455,7 +348,7 @@ mod source_appends {
                 "This is third line",
             ],
         );
-        assert_eq!(3, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_some());
     }
 
     #[test]
@@ -468,7 +361,7 @@ mod source_appends {
                 "This is third line.",
             ],
         );
-        assert_eq!(2, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_some());
     }
 
     #[test]
@@ -481,7 +374,7 @@ mod source_appends {
                 "This is third line",
             ],
         );
-        assert_eq!(3, ps.screen.unterminated);
+        assert!(ps.screen.tail_line.is_some());
     }
 }
 
