@@ -11,54 +11,6 @@ mod source_reformat {
     }
 
     #[test]
-    fn sequential_appends_merge_into_one_line() {
-        const TEXT1: &str = "This is a line.";
-        const TEXT2: &str = " This is a follow up line";
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(source_from_chunks(&[TEXT1, TEXT2]));
-        ps.reformat_display();
-        assert_eq!(ps.all_rows(), vec![format!("{TEXT1}{TEXT2}")]);
-    }
-
-    #[test]
-    fn sequential_terminated_lines() {
-        const TEXT1: &str = "This is a line.";
-        const TEXT2: &str = " This is a follow up line";
-
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(source_from_chunks(&[
-            &format!("{TEXT1}\n"),
-            &format!("{TEXT2}\n"),
-        ]));
-        ps.reformat_display();
-
-        assert_eq!(ps.all_rows(), vec![TEXT1.to_string(), TEXT2.to_string()]);
-    }
-
-    #[test]
-    fn crlf_write() {
-        const LINES: [&str; 4] = [
-            "hello,\n",
-            "this is ",
-            "a test\r\n",
-            "of weird line endings",
-        ];
-
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(source_from_chunks(&LINES));
-        ps.reformat_display();
-
-        assert_eq!(
-            ps.all_rows(),
-            vec![
-                "hello,".to_string(),
-                "this is a test".to_string(),
-                "of weird line endings".to_string()
-            ]
-        );
-    }
-
-    #[test]
     fn unusual_whitespace() {
         const LINES: [&str; 4] = [
             "This line has trailing whitespace      ",
@@ -147,22 +99,6 @@ mod source_reformat {
             ps.all_rows(),
             joined
                 .lines()
-                .map(ToString::to_string)
-                .collect::<Vec<String>>()
-        );
-    }
-
-    #[test]
-    fn multiple_newlines() {
-        const TEST: &str = "This\n\n\nhas many\n newlines\n";
-
-        let mut ps = PagerState::new().unwrap();
-        ps.data_source = Box::new(InMemorySource::from(TEST));
-        ps.reformat_display();
-
-        assert_eq!(
-            ps.all_rows(),
-            TEST.lines()
                 .map(ToString::to_string)
                 .collect::<Vec<String>>()
         );

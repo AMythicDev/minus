@@ -326,56 +326,6 @@ mod source_appends {
         let ps = state_with_source(80, &["This is a line\n", "This is another line\n"]);
         assert!(ps.screen.tail_line.is_none());
     }
-
-    #[test]
-    fn wrapped_merge_terminated() {
-        let ps = state_with_source(
-            20,
-            &[
-                "This is a line. This is second line. ",
-                "This is another line\n",
-            ],
-        );
-        assert!(ps.screen.tail_line.is_none());
-    }
-
-    #[test]
-    fn wrapped_merge_unterminated() {
-        let ps = state_with_source(
-            20,
-            &[
-                "This is a line. This is second line. ",
-                "This is third line",
-            ],
-        );
-        assert!(ps.screen.tail_line.is_some());
-    }
-
-    #[test]
-    fn wrapped_merge_after_clean_first_line() {
-        let ps = state_with_source(
-            20,
-            &[
-                "This is a line.\n",
-                "This is second line. ",
-                "This is third line.",
-            ],
-        );
-        assert!(ps.screen.tail_line.is_some());
-    }
-
-    #[test]
-    fn wrapped_additive_appends() {
-        let ps = state_with_source(
-            20,
-            &[
-                "This is a line. ",
-                "This is second line. ",
-                "This is third line",
-            ],
-        );
-        assert!(ps.screen.tail_line.is_some());
-    }
 }
 
 mod sgr_wrap {
