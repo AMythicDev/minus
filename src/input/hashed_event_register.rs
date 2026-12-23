@@ -10,15 +10,13 @@ use crate::PagerState;
 use crossterm::event::{Event, MouseEvent};
 use std::{collections::HashMap, collections::hash_map::RandomState, hash::Hash, sync::Arc};
 
-use std::borrow::Cow;
-
 /// A convenient type for the return type of [`HashedEventRegister::get`]
 type EventReturnType = Arc<dyn Fn(Event, &PagerState) -> InputEvent + Send + Sync>;
 
 #[derive(Clone)]
 struct EventCallback {
     cb: EventReturnType,
-    desc: Cow<'static, str>,
+    desc: String,
 }
 
 // //////////////////////////////
@@ -119,7 +117,7 @@ impl HashedEventRegister {
     #[must_use]
     pub fn format_help(&self) -> String {
         let entries = self.0.iter().filter_map(|(k, v)| match k {
-            EventWrapper::ExactMatchEvent(Event::Key(ke)) => Some((ke, v.desc.as_ref())),
+            EventWrapper::ExactMatchEvent(Event::Key(ke)) => Some((ke, v.desc.as_str())),
             _ => None,
         });
         crate::help::format_help_table_from_entries(entries)
@@ -142,7 +140,7 @@ impl HashedEventRegister {
             EventWrapper::WildEvent,
             EventCallback {
                 cb: Arc::new(cb),
-                desc: Cow::Borrowed(""),
+                desc: String::new(),
             },
         );
     }
@@ -165,7 +163,7 @@ impl HashedEventRegister {
             EventWrapper::ExactMatchEvent(Event::Resize(0, 0)),
             EventCallback {
                 cb: Arc::new(cb),
-                desc: Cow::Borrowed(""),
+                desc: String::new(),
             },
         );
     }
@@ -190,7 +188,7 @@ impl HashedEventRegister {
     pub fn map_km_parsed(
         &mut self,
         keys: Vec<EventWrapper>,
-        desc: impl Into<Cow<'static, str>>,
+        desc: impl Into<String>,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
         let cb: EventReturnType = Arc::new(cb);
@@ -222,7 +220,7 @@ impl HashedEventRegister {
     pub fn map_keys(
         &mut self,
         keys: &[&str],
-        desc: impl Into<Cow<'static, str>>,
+        desc: impl Into<String>,
         cb: impl Fn(Event, &PagerState) -> InputEvent + Send + Sync + 'static,
     ) {
         let evs = keys

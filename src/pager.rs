@@ -11,7 +11,6 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use crossterm::event::Event;
-use std::borrow::Cow;
 
 #[cfg(feature = "search")]
 use crate::minus_core::commands::IncrementalSearchCondition;
@@ -260,7 +259,7 @@ impl Pager {
     pub fn map_keys<C, I, S>(
         &self,
         desc: I,
-        help: impl Into<Cow<'static, str>>,
+        help: impl Into<String>,
         cb: C,
     ) -> Result<(), MinusError>
     where
@@ -313,7 +312,7 @@ impl Pager {
             .collect::<Vec<EventWrapper>>();
         Ok(self.tx.send(Command::AddInputBinding(
             InputType::KeyMouse(desc_strs),
-            Cow::Borrowed(""),
+            String::new(),
             Box::new(cb),
         ))?)
     }
@@ -342,7 +341,7 @@ impl Pager {
     {
         Ok(self.tx.send(Command::AddInputBinding(
             InputType::Resize,
-            Cow::Borrowed(""),
+            String::new(),
             Box::new(cb),
         ))?)
     }
@@ -367,7 +366,7 @@ impl Pager {
     {
         Ok(self.tx.send(Command::AddInputBinding(
             InputType::Wild,
-            Cow::Borrowed(""),
+            String::new(),
             Box::new(cb),
         ))?)
     }
@@ -460,7 +459,7 @@ impl Pager {
         if all {
             Ok(self
                 .tx
-                .send(Command::RemoveInputBinding(InputType::AllMouses))?)
+                .send(Command::RemoveInputBinding(InputType::AllMice))?)
         } else {
             Ok(self
                 .tx

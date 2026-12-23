@@ -3,7 +3,6 @@
 //! This module only declares the [Command] type. To know how they are handled internally see
 //! the [`ev_handler`](super::ev_handler).
 
-use std::borrow::Cow;
 use std::fmt::Debug;
 
 use crate::{
@@ -30,7 +29,7 @@ pub enum IoCommand {
 pub enum InputType {
     KeyMouse(Vec<EventWrapper>),
     AllKeys,
-    AllMouses,
+    AllMice,
     Resize,
     Wild,
 }
@@ -71,7 +70,7 @@ pub enum Command {
     SetIncrementalSearchCondition(IncrementalSearchCondition),
 
     // Input
-    AddInputBinding(InputType, Cow<'static, str>, input::InputEventBoxed),
+    AddInputBinding(InputType, String, input::InputEventBoxed),
     RemoveInputBinding(InputType),
 
     Io(IoCommand),
