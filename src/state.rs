@@ -6,6 +6,7 @@ use crate::search::{SearchMode, SearchOpts, next_nth_match};
 
 use crate::{
     LineNumbers, OutputSink,
+    cursor::ViewCursor,
     error::{MinusError, TermError},
     hooks::Hooks,
     input::{self, HashedEventRegister},
@@ -154,7 +155,7 @@ pub(crate) struct HelpState {
     /// The data source the pager had before help was shown; restored on exit
     pub(crate) data_source: Box<dyn DataSource>,
 }
-#[allow(clippy::module_name_repetitions)]
+#[allow(clippy::module_name_repetitions, clippy::struct_excessive_bools)]
 pub struct PagerState {
     /// Configuration for line numbers. See [`LineNumbers`]
     pub line_numbers: LineNumbers,
@@ -230,6 +231,12 @@ pub struct PagerState {
     #[cfg(feature = "static_output")]
     pub(crate) run_no_overflow: bool,
     pub(crate) lines_to_row_map: LinesRowMap,
+    /// Where the view is as a line and a row inside it, once a cursor movement has set it.
+    /// While it is set it, and not `upper_mark`, decides what is drawn: it needs no scan.
+    pub(crate) cursor: Option<ViewCursor>,
+    /// Whether `upper_mark` still tells the display row of `cursor`. It can't until the scan
+    /// has reached the cursor's line.
+    pub(crate) mark_known: bool,
     /// The rescan in progress, if any
     pub(crate) scan_job: Option<ScanJob>,
     /// Value for follow mode.
@@ -302,6 +309,8 @@ impl PagerState {
             prefix_num: String::new(),
             lines_to_row_map: LinesRowMap::new(),
             scan_job: None,
+            cursor: None,
+            mark_known: true,
             follow_output: false,
             selection_anchor: None,
             help_state: None,
@@ -387,6 +396,9 @@ impl PagerState {
     /// the scan reaches the anchor line the old rows stay on screen.
     pub(crate) fn begin_rescan(&mut self, anchor: Option<usize>) {
         let end_line = self.data_source.line_count();
+        // The cursor keeps its line through any change of layout, so it needs no pinned view
+        let anchor = anchor.filter(|_| self.cursor.is_none());
+        self.mark_known &= self.cursor.is_none();
         let anchor = anchor
             .or_else(|| self.scan_job.as_ref().and_then(|job| job.anchor))
             .map(|line| line.min(end_line.saturating_sub(1)))
@@ -436,6 +448,115 @@ impl PagerState {
         self.search_state.search_idx.clear();
         self.screen.window.invalidate();
         self.screen.header.invalidate();
+    }
+
+    /// The layout of what is read live from the source, for the cursor
+    fn cursor_layout(&self) -> RowLayout<'_> {
+        RowLayout::new(
+            self.line_numbers,
+            self.cols,
+            self.screen.line_wrapping,
+            self.data_source.line_count(),
+            #[cfg(feature = "search")]
+            self.search_state.search_term.as_ref(),
+        )
+    }
+
+    /// Where the view is: the cursor, or the one `upper_mark` stands for
+    pub(crate) fn cursor_now(&self) -> ViewCursor {
+        if let Some(cursor) = self.cursor {
+            return cursor;
+        }
+        self.line_of_row(self.upper_mark)
+            .and_then(|line| Some((line, self.row_of_line(line)?)))
+            .map_or(ViewCursor::TOP, |(line, first)| ViewCursor {
+                line,
+                row: self.upper_mark.saturating_sub(first),
+            })
+    }
+
+    /// The last cursor position that still fills the screen
+    fn cursor_end(&self) -> ViewCursor {
+        ViewCursor::end(
+            self.data_source.as_ref(),
+            &self.cursor_layout(),
+            self.content_rows(),
+        )
+    }
+
+    /// Keep the cursor on a row that exists, as the text or the terminal may have changed
+    pub(crate) fn settle_cursor(&mut self) -> ViewCursor {
+        let layout = self.cursor_layout();
+        let mut cursor = self.cursor_now().min(self.cursor_end());
+        let text = self.data_source.line(cursor.line).unwrap_or_default();
+        cursor.row = cursor
+            .row
+            .min(layout.row_span(&text, cursor.line).saturating_sub(1));
+        self.cursor = Some(cursor);
+        cursor
+    }
+
+    /// Put the view at `cursor`, and work out `upper_mark` if the scan has got there
+    fn place_cursor(&mut self, cursor: ViewCursor) -> bool {
+        self.cursor = Some(cursor);
+        match self.row_of_line(cursor.line) {
+            Some(first) => {
+                self.upper_mark = first + cursor.row;
+                self.mark_known = true;
+            }
+            None => self.mark_known = false,
+        }
+        let end = self.cursor_end();
+        end > ViewCursor::TOP && cursor >= end
+    }
+
+    /// Bring `upper_mark` up to date once the scan covers the cursor
+    pub(crate) fn resync_mark(&mut self) {
+        if let Some(cursor) = self.cursor
+            && !self.mark_known
+        {
+            self.place_cursor(cursor);
+        }
+    }
+
+    /// Scroll the view by `by` rows, up when negative. Returns whether it is at the end now.
+    pub(crate) fn scroll_cursor(&mut self, by: isize) -> bool {
+        let from = self.settle_cursor();
+        let layout = self.cursor_layout();
+        let src = self.data_source.as_ref();
+        let end = self.cursor_end();
+        let up = by < 0;
+        let (mut to, mut moved) = if up {
+            from.backward(src, &layout, by.unsigned_abs())
+        } else {
+            from.forward(src, &layout, by.unsigned_abs())
+        };
+        if to > end {
+            moved -= end.rows_between(src, &layout, to);
+            to = end;
+        }
+        let eof = end > ViewCursor::TOP && to >= end;
+        self.cursor = Some(to);
+        if self.mark_known {
+            self.upper_mark = if up {
+                self.upper_mark.saturating_sub(moved)
+            } else {
+                self.upper_mark.saturating_add(moved)
+            };
+        }
+        eof
+    }
+
+    /// Put line `line` (0 based) at the top, or as near as the end of the text allows
+    pub(crate) fn go_to_line(&mut self, line: usize) -> bool {
+        let at = ViewCursor::at_line(&self.cursor_layout(), line).min(self.cursor_end());
+        self.place_cursor(at)
+    }
+
+    /// Show the end of the text
+    pub(crate) fn go_to_end(&mut self) -> bool {
+        let end = self.cursor_end();
+        self.place_cursor(end)
     }
 
     /// Whether the rows on screen belong to the layout before the rescan in progress
@@ -532,7 +653,13 @@ impl PagerState {
         } else if job.full {
             // Redraw at once while the screen isn't full yet, else only now and then
             let filling = self.screen.row_count < self.upper_mark + self.rows;
-            if moved || filling || job.last_redraw.elapsed() >= SCAN_REDRAW {
+            if self.cursor.is_some() {
+                // The screen doesn't depend on the scan, only the progress in the prompt does
+                if job.last_redraw.elapsed() >= SCAN_REDRAW {
+                    job.last_redraw = Instant::now();
+                    command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+                }
+            } else if moved || filling || job.last_redraw.elapsed() >= SCAN_REDRAW {
                 job.last_redraw = Instant::now();
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
             }
@@ -645,6 +772,7 @@ impl PagerState {
         };
         self.search_state.search_mark = self.search_state.search_idx.range(..row).count();
         self.upper_mark = row;
+        self.cursor = None;
         job.jump = false;
         true
     }
@@ -672,12 +800,14 @@ impl PagerState {
             if job.jump && !idx.is_empty() {
                 // Nothing at or after the view: wrap to the first match
                 self.upper_mark = idx.iter().next().copied().unwrap_or(0);
+                self.cursor = None;
             } else if job.jump {
                 command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
             }
             self.search_state.search_mark =
                 next_nth_match(&self.search_state.search_idx, self.upper_mark, 0).unwrap_or(0);
         }
+        self.resync_mark();
         self.format_prompt();
 
         if job.full || !self.follow_output {
@@ -1063,6 +1193,25 @@ impl PagerState {
         self.ensure_rows(start, end);
         (start..end)
             .filter_map(|absolute_row| self.render_row_for_display(absolute_row))
+            .collect()
+    }
+
+    /// The rows that fill the screen from `cursor`, cropped for horizontal scrolling
+    pub(crate) fn render_rows_from_cursor(&self, cursor: ViewCursor) -> Vec<Cow<'_, str>> {
+        let rows = screen::rows_from(
+            self.data_source.as_ref(),
+            &self.cursor_layout(),
+            cursor,
+            self.content_rows(),
+        );
+        rows.into_iter()
+            .map(|row| {
+                if self.screen.line_wrapping {
+                    Cow::Owned(row)
+                } else {
+                    Cow::Owned(self.crop_row_for_horizontal_scroll(&row).into_owned())
+                }
+            })
             .collect()
     }
 
@@ -1605,6 +1754,87 @@ mod tests {
         ps.begin_search_rescan(ps.capture_anchor());
         ps.finish_scan_with(&mut queue);
         assert!(queue.contains(&Command::SendMessage("Pattern not found".to_string())));
+    }
+
+    #[test]
+    fn the_cursor_moves_without_any_scan() {
+        let mut ps = sliced_state();
+        ps.begin_rescan(None);
+        assert_eq!(ps.screen.row_count, 0, "nothing scanned yet");
+
+        assert!(!ps.go_to_line(4000));
+        assert_eq!(
+            ps.cursor,
+            Some(crate::cursor::ViewCursor { line: 4000, row: 0 })
+        );
+        assert!(!ps.mark_known);
+        let at = ps.settle_cursor();
+        let rows = ps.render_rows_from_cursor(at);
+        assert!(rows[0].starts_with("line 4000"), "{rows:?}");
+        assert_eq!(rows.len(), ps.content_rows());
+
+        ps.scroll_cursor(3);
+        ps.scroll_cursor(-1);
+        assert!(ps.go_to_end());
+        let at = ps.settle_cursor();
+        let rows = ps.render_rows_from_cursor(at);
+        assert_eq!(rows.last().unwrap(), "line 4999");
+
+        // Once the scan has caught up the display row is known again, and it is the right one
+        ps.go_to_line(4000);
+        ps.scroll_cursor(5);
+        ps.finish_scan();
+        assert!(ps.mark_known);
+        let mut fresh = sliced_state();
+        fresh.reformat_display();
+        let all = fresh.all_rows();
+        let at = ps.settle_cursor();
+        let rows = ps.render_rows_from_cursor(at);
+        assert_eq!(rows[..], all[ps.upper_mark..ps.upper_mark + rows.len()]);
+    }
+
+    #[test]
+    fn a_layout_change_keeps_the_cursor_line_with_no_pinned_view() {
+        let mut ps = sliced_state();
+        ps.reformat_display();
+        ps.go_to_line(4000);
+        ps.scroll_cursor(2);
+        let line = ps.cursor.unwrap().line;
+
+        let anchor = ps.capture_anchor();
+        ps.cols = 33;
+        ps.begin_rescan(anchor);
+        assert!(!ps.view_is_stale());
+        assert!(!ps.mark_known);
+        assert_eq!(ps.cursor.unwrap().line, line);
+        let at = ps.settle_cursor();
+        assert_eq!(at.line, line);
+        assert!(ps.render_rows_from_cursor(at)[0].contains(&format!("line {line}")) || at.row > 0);
+
+        ps.finish_scan();
+        assert!(ps.mark_known);
+        let first = ps.row_of_line(line).unwrap();
+        assert_eq!(ps.upper_mark, first + ps.cursor.unwrap().row);
+    }
+
+    #[test]
+    fn a_known_mark_follows_scrolling() {
+        let mut ps = sliced_state();
+        ps.reformat_display();
+        ps.go_to_line(1000);
+        let at = ps.upper_mark;
+        ps.scroll_cursor(37);
+        assert_eq!(ps.upper_mark, at + 37);
+        ps.scroll_cursor(-50);
+        assert_eq!(ps.upper_mark, at - 13);
+        ps.scroll_cursor(isize::MAX);
+        assert_eq!(ps.upper_mark, ps.max_upper_mark());
+        ps.scroll_cursor(-3);
+        assert_eq!(ps.upper_mark, ps.max_upper_mark() - 3);
+        assert_eq!(
+            Some(ps.upper_mark),
+            Some(ps.row_of_line(ps.cursor.unwrap().line).unwrap() + ps.cursor.unwrap().row)
+        );
     }
 
     #[test]

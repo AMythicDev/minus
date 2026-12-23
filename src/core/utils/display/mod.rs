@@ -165,6 +165,13 @@ pub fn write_text_checked<L: Display + AsRef<str>>(
 }
 
 pub fn write_from_pagerstate(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
+    if ps.cursor.is_some() && ps.frozen_lines == 0 {
+        // Straight from the source: no scan, so no wait for one
+        let cursor = ps.settle_cursor();
+        let rows = ps.render_rows_from_cursor(cursor);
+        return write_raw_lines(out, &rows, Some("\r"));
+    }
+
     let vp = ps.viewport();
 
     // Clamp the upper mark into the scrollable content region

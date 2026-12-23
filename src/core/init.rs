@@ -93,9 +93,12 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
     if is_static {
         // Static output is written once, so the whole text has to be laid out
         ps.finish_scan();
-    } else {
-        // Lay out the first screen before it is drawn; the loop scans the rest
+    } else if ps.follow_output {
+        // Following starts at the end, which is a row the scan has to find
         ps.step_scan(Some(SCAN_SLICE), &mut CommandQueue::new_zero());
+    } else {
+        // The first screen is read straight from the source: no wait for the scan
+        ps.cursor = Some(crate::cursor::ViewCursor::TOP);
     }
     ps.run_hooks(Hook::PrePagerStart);
 

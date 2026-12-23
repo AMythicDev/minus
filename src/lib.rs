@@ -198,6 +198,7 @@
 //! [follow-mode]: struct.Pager.html#method.follow_output
 //! [paging]: https://en.wikipedia.org/wiki/Terminal_pager
 //! [README]: https://github.com/arijit79/minus#motivation
+mod cursor;
 #[cfg(feature = "dynamic_output")]
 mod dynamic_pager;
 pub mod error;

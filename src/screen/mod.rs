@@ -14,7 +14,7 @@ mod window;
 pub use window::WindowCache;
 #[cfg(test)]
 pub(crate) use window::scan_lines;
-pub(crate) use window::{RowLayout, ScanStats, format_row_range, scan_range};
+pub(crate) use window::{RowLayout, ScanStats, format_row_range, rows_from, scan_range};
 
 // |||||||||||||||||||||||||||||||||||||||||||||||||||||||
 //  TYPES TO BETTER DESCRIBE THE PURPOSE OF STRINGS

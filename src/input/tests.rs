@@ -23,7 +23,7 @@ fn test_kb_nav() {
         });
 
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark + 1)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -36,7 +36,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark - 1)),
+            Some(InputEvent::Scroll(-1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -49,7 +49,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(0)),
+            Some(InputEvent::GoToLine(0)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -63,7 +63,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
-            Some(InputEvent::UpdateUpperMark(8)),
+            Some(InputEvent::Scroll(-4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -76,7 +76,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -89,7 +89,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -102,7 +102,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -116,7 +116,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
-            Some(InputEvent::UpdateUpperMark(16)),
+            Some(InputEvent::Scroll(4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -131,7 +131,7 @@ fn test_kb_nav() {
         });
         // Rows is 5 and upper_mark is at 12 so result should be 14
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(14)),
+            Some(InputEvent::Scroll(2)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -146,7 +146,7 @@ fn test_kb_nav() {
         });
         // Rows is 5 and upper_mark is at 12 so result should be 10
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(10)),
+            Some(InputEvent::Scroll(-2)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -160,7 +160,7 @@ fn test_kb_nav() {
         });
         // rows is 5, therefore upper_mark = upper_mark - rows -1
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(16)),
+            Some(InputEvent::Scroll(4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -174,7 +174,7 @@ fn test_kb_nav() {
         });
         // therefore upper_mark += 1
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(13)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -209,31 +209,31 @@ fn test_kb_nav_content_rows_with_frozen_header() {
         pager
             .input_classifier
             .classify_input(key(KeyCode::PageDown, KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(17))
+        Some(InputEvent::Scroll(7))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::PageUp, KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(3))
+        Some(InputEvent::Scroll(-7))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &pager),
-        Some(InputEvent::UpdateUpperMark(13))
+        Some(InputEvent::Scroll(3))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &pager),
-        Some(InputEvent::UpdateUpperMark(7))
+        Some(InputEvent::Scroll(-3))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char(' '), KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(17))
+        Some(InputEvent::Scroll(7))
     );
 }
 
@@ -271,7 +271,7 @@ fn test_mouse_nav() {
         });
 
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark + 5)),
+            Some(InputEvent::Scroll(5)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -284,7 +284,7 @@ fn test_mouse_nav() {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark - 5)),
+            Some(InputEvent::Scroll(-5)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -345,7 +345,7 @@ fn test_saturation() {
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -363,7 +363,7 @@ fn test_saturation() {
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MIN)),
+            Some(InputEvent::Scroll(-1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }

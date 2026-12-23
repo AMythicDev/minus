@@ -24,6 +24,7 @@ use super::format_search_rows;
 use super::{format_line, is_single_row};
 use crate::{
     LineNumbers,
+    cursor::ViewCursor,
     minus_core::{self, utils::LinesRowMap},
     source::DataSource,
 };
@@ -293,6 +294,31 @@ pub fn format_row_range(
         if first_row >= range.end {
             break;
         }
+        let line = lines.next().unwrap_or_default();
+        match layout.push_rows(&line, idx, first_row, &range, &mut out) {
+            Some(span) => first_row += span,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Format `count` rows starting at row `cursor.row` of line `cursor.line`
+///
+/// Reads only the lines on the way, so it needs no scan. The result is shorter than `count`
+/// if the text ends first.
+pub fn rows_from(
+    source: &dyn DataSource,
+    layout: &RowLayout<'_>,
+    cursor: ViewCursor,
+    count: usize,
+) -> Vec<String> {
+    let range = cursor.row..cursor.row.saturating_add(count);
+    let mut out = Vec::with_capacity(count);
+    // Rows are counted from the first row of `cursor.line`
+    let mut first_row = 0;
+    let mut lines = source.lines(cursor.line..layout.line_count);
+    for idx in cursor.line..layout.line_count {
         let line = lines.next().unwrap_or_default();
         match layout.push_rows(&line, idx, first_row, &range, &mut out) {
             Some(span) => first_row += span,

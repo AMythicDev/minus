@@ -55,6 +55,31 @@ pub fn handle_event(
         }
         // The rows on screen are the old layout, which can't be scrolled
         Command::UserInput(InputEvent::UpdateUpperMark(_)) if p.view_is_stale() => {}
+        // Moving by rows or lines keeps the view as a cursor, which needs no scan. With a sticky
+        // header the rows are those of the scan, so these fall back to the old way.
+        Command::UserInput(
+            ev @ (InputEvent::Scroll(_) | InputEvent::GoToLine(_) | InputEvent::GoToEnd),
+        ) if p.frozen_lines > 0 => {
+            let row = match ev {
+                InputEvent::Scroll(by) => p.upper_mark.saturating_add_signed(by),
+                InputEvent::GoToLine(line) => p.row_of_line(line).unwrap_or(usize::MAX - 1),
+                _ => usize::MAX - 1,
+            };
+            command_queue.push_back(Command::Io(IoCommand::SetUpperMark(row)));
+        }
+        Command::UserInput(
+            ev @ (InputEvent::Scroll(_) | InputEvent::GoToLine(_) | InputEvent::GoToEnd),
+        ) => {
+            let at_end = match ev {
+                InputEvent::Scroll(by) => p.scroll_cursor(by),
+                InputEvent::GoToLine(line) => p.go_to_line(line),
+                _ => p.go_to_end(),
+            };
+            if at_end {
+                p.run_hooks(Hook::EofReached);
+            }
+            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        }
         Command::UserInput(InputEvent::UpdateUpperMark(um)) => {
             command_queue.push_back(Command::Io(IoCommand::SetUpperMark(um)));
         }
@@ -386,6 +411,8 @@ pub fn handle_io_command(
         }
         IoCommand::SetUpperMark(_) if p.view_is_stale() => {}
         IoCommand::SetUpperMark(mut um) => {
+            // An absolute row replaces the cursor
+            p.cursor = None;
             display::draw_for_change(out, p, &mut um)?;
             if p.is_at_eof(um) {
                 p.run_hooks(Hook::EofReached);
