@@ -43,8 +43,7 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::Exit) => {
-            if p.help_state.is_some() {
-                p.exit_help();
+            if p.exit_help() {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 return;
             }
@@ -134,8 +133,7 @@ pub fn handle_event(
             }
         }
         Command::UserInput(InputEvent::RestorePrompt) => {
-            if p.help_state.is_some() {
-                p.exit_help();
+            if p.exit_help() {
                 command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
                 return;
             }
@@ -145,9 +143,7 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
         }
         Command::UserInput(InputEvent::ShowHelp) => {
-            if p.help_state.is_some() {
-                p.exit_help();
-            } else {
+            if !p.exit_help() {
                 p.show_help();
             }
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));

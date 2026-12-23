@@ -597,45 +597,48 @@ impl PagerState {
         let help_source = InMemorySource::from(help_text);
         help_source.finish();
 
-        let saved = HelpState {
-            screen: std::mem::take(&mut self.screen),
-            view: self.view,
-            left_mark: self.left_mark,
-            prompt: std::mem::take(&mut self.prompt),
-            follow_output: self.follow_output,
-            line_numbers: self.line_numbers,
-            frozen_lines: self.frozen_lines,
-            data_source: std::mem::replace(&mut self.data_source, Box::new(help_source)),
+        let mut help = HelpState {
+            screen: Screen {
+                line_wrapping: false,
+                ..Screen::default()
+            },
+            view: ViewCursor::TOP,
+            left_mark: 0,
+            prompt: "HELP -- Press q, Enter, or Alt-h to return to pager".to_string(),
+            follow_output: false,
+            line_numbers: LineNumbers::Disabled,
+            frozen_lines: 0,
+            data_source: Box::new(help_source),
         };
-
-        self.screen = Screen::default();
-        self.screen.line_wrapping = false;
-        self.view = ViewCursor::TOP;
-        self.left_mark = 0;
-        self.follow_output = false;
-        self.line_numbers = LineNumbers::Disabled;
-        self.frozen_lines = 0;
-        self.prompt = "HELP -- Press q, Enter, or Alt-h to return to pager".to_string();
+        self.swap_help(&mut help);
         self.message = None;
-        self.help_state = Some(saved);
+        self.help_state = Some(help);
         self.reformat_display();
     }
 
-    /// Exit help mode, restoring the original document and scroll position.
-    pub(crate) fn exit_help(&mut self) {
-        if let Some(saved) = self.help_state.take() {
-            self.screen = saved.screen;
-            self.view = saved.view;
-            self.left_mark = saved.left_mark;
-            self.prompt = saved.prompt;
-            self.follow_output = saved.follow_output;
-            self.line_numbers = saved.line_numbers;
-            self.frozen_lines = saved.frozen_lines;
-            self.data_source = saved.data_source;
-            self.message = None;
-            // The document may be huge: scan it in slices like any other rescan
-            self.begin_rescan();
-        }
+    /// Exit help mode, restoring the original document and scroll position. Returns whether
+    /// help was open.
+    pub(crate) fn exit_help(&mut self) -> bool {
+        let Some(mut saved) = self.help_state.take() else {
+            return false;
+        };
+        self.swap_help(&mut saved);
+        self.message = None;
+        // The document may be huge: scan it in slices like any other rescan
+        self.begin_rescan();
+        true
+    }
+
+    /// Exchange the fields that make up the document with the ones in `other`
+    fn swap_help(&mut self, other: &mut HelpState) {
+        std::mem::swap(&mut self.screen, &mut other.screen);
+        std::mem::swap(&mut self.view, &mut other.view);
+        std::mem::swap(&mut self.left_mark, &mut other.left_mark);
+        std::mem::swap(&mut self.prompt, &mut other.prompt);
+        std::mem::swap(&mut self.follow_output, &mut other.follow_output);
+        std::mem::swap(&mut self.line_numbers, &mut other.line_numbers);
+        std::mem::swap(&mut self.frozen_lines, &mut other.frozen_lines);
+        std::mem::swap(&mut self.data_source, &mut other.data_source);
     }
 
     pub(crate) fn run_hooks(&mut self, hook: crate::hooks::Hook) {
