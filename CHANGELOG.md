@@ -1,9 +1,13 @@
 # Changelog
 This file documents all changes made to the project and is updated before each release.
 
-## Unreleased
+## v5.9.0 [2026-12-23]
 ### Added
-* Add `Pager::set_frozen_lines` to keep the first `n` lines (e.g. a header) fixed while the rest of the output scrolls beneath them.
+* [#173](https://github.com/arijit79/minus/pull/173): Add `Pager::set_frozen_lines` to keep the first `n` lines (e.g. a header) fixed while the rest of the output scrolls beneath them.
+
+### Fixed
+* [#178](https://github.com/arijit79/minus/pull/178): Don't panic when a search query has no matches.
+* Keep SGR styles on wrapped rows and fix selection copy with ANSI codes and dropped break spaces.
 
 ## v5.8.0 [2026-09-19]
 ### Added
