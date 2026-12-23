@@ -224,9 +224,9 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
 /// Then it will be do some checks if it is really necessory to redraw the screen
 /// and redraw if it event requires it to do so.
 ///
-/// For example if all rows in a terminal aren't filled and a
-/// [`AppendData`](super::commands::Command::AppendData) event occurs, it is absolutely necessary to
-/// update the screen immediately; while if all rows are filled, we can omit to redraw the screen.
+/// For example if all rows in a terminal aren't filled and the data source grows, it is
+/// absolutely necessary to update the screen immediately; while if the page doesn't reach the
+/// end of the text, we can omit to redraw the screen.
 #[allow(clippy::too_many_lines)]
 fn start_reactor(
     rx: &Receiver<Command>,

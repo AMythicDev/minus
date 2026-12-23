@@ -26,7 +26,7 @@ use crate::search::SearchOpts;
 ///
 /// before or while the pager is running.
 ///
-/// [`Pager`] never holds the text itself — the text lives in a [`DataSource`](crate::source::DataSource)
+/// [`Pager`] never holds the text itself — the text lives in a [`DataSource`]
 /// which the application owns and feeds by its own means. Hand the source over with
 /// [`Pager::set_data_source`] and minus reads lines from it on demand. For example, you can
 /// feed a source while the pager runs:
@@ -61,14 +61,14 @@ impl Pager {
         Self { tx, rx }
     }
 
-    /// Set the [`DataSource`](crate::source::DataSource) the pager reads text from
+    /// Set the [`DataSource`] the pager reads text from
     ///
     /// The source becomes the single storage of the text: minus reads lines from it on demand
     /// and never writes text into it. Sources that grow over time (dynamic feeds) are fed by
     /// the application itself through its own means; minus notices new data while the pager
     /// runs. Sources shared across threads should be wrapped in a mutex, for example
     /// `Arc<Mutex<InMemorySource>>`, which itself implements
-    /// [`DataSource`](crate::source::DataSource).
+    /// [`DataSource`].
     ///
     /// # Errors
     /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data

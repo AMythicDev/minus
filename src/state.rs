@@ -100,7 +100,7 @@ pub struct Selection {
 /// Lines scanned between two checks of the clock
 const SCAN_CHUNK: usize = 512;
 /// How long one slice of a scan may take, so keys are handled in between
-#[cfg(any(feature = "dynamic_output", test))]
+#[cfg(feature = "dynamic_output")]
 pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
 /// Least time between two redraws of the prompt while a scan runs
 const SCAN_REDRAW: Duration = Duration::from_millis(100);
@@ -247,7 +247,7 @@ pub struct PagerState {
     pub search_state: SearchState,
     pub screen: Screen,
     /// The data source: the single storage of the text being paged. Mutation happens only
-    /// through the event loop, via [`Command::SetDataSource`](crate::minus_core::commands::Command::SetDataSource).
+    /// through the event loop, via [`Command::SetDataSource`].
     pub(crate) data_source: Box<dyn DataSource>,
     pub selection: Option<Selection>,
     /// The prompt displayed at the bottom wrapped to available terminal width

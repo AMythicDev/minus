@@ -50,7 +50,7 @@ impl CommandQueue {
     }
 
     /// Whether `value` is waiting in the queue
-    #[cfg(test)]
+    #[cfg(all(test, feature = "search"))]
     pub fn contains(&self, value: &Command) -> bool {
         self.0.contains(value)
     }
