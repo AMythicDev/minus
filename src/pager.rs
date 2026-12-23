@@ -574,33 +574,6 @@ impl Pager {
         Ok(())
     }
 
-    /// Adds a function that will be called when the user quits the pager
-    ///
-    /// Multiple functions can be stored for calling when the user quits. These functions
-    /// run sequentially in the order they were added
-    ///
-    /// # Errors
-    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
-    /// could not be sent to the receiver
-    ///
-    /// # Example
-    /// ```
-    /// use minus::Pager;
-    ///
-    /// fn hello() {
-    ///     println!("Hello");
-    /// }
-    ///
-    /// let pager = Pager::new();
-    /// pager.add_exit_callback(Box::new(hello)).expect("Failed to communicate with the pager");
-    /// ```
-    pub fn add_exit_callback(
-        &self,
-        cb: Box<dyn FnMut() + Send + Sync + 'static>,
-    ) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::AddExitCallback(cb))?)
-    }
-
     /// Configures follow output
     ///
     /// When set to true, minus ensures that the user's screen always follows the end part of the

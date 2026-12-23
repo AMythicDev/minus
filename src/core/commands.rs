@@ -61,7 +61,6 @@ pub enum Command {
     SetOutputSink(Box<dyn OutputSink>),
 
     // Configuration options
-    AddExitCallback(Box<dyn FnMut() + Send + Sync + 'static>),
     AddHook(Hook, u64, HookCallback),
     RemoveHook(Hook, u64),
     #[cfg(feature = "static_output")]
@@ -87,8 +86,7 @@ impl PartialEq for Command {
             (Self::ShowPrompt(d1), Self::ShowPrompt(d2)) => d1 == d2,
             #[cfg(feature = "static_output")]
             (Self::SetRunNoOverflow(d1), Self::SetRunNoOverflow(d2)) => d1 == d2,
-            (Self::AddExitCallback(_), Self::AddExitCallback(_))
-            | (Self::AddHook(..), Self::AddHook(..))
+            (Self::AddHook(..), Self::AddHook(..))
             | (Self::SetOutputSink(_), Self::SetOutputSink(_))
             | (Self::SetDataSource(_), Self::SetDataSource(_)) => true,
             (Self::RemoveHook(h1, id1), Self::RemoveHook(h2, id2)) => h1 == h2 && id1 == id2,
@@ -116,7 +114,6 @@ impl Debug for Command {
             Self::ShowPrompt(show) => write!(f, "ShowPrompt({show:?})"),
             #[cfg(feature = "search")]
             Self::SetIncrementalSearchCondition(_) => write!(f, "IncrementalSearchCondition"),
-            Self::AddExitCallback(_) => write!(f, "AddExitCallback"),
             Self::AddHook(h, id, _) => write!(f, "AddHook({h:?}, {id})"),
             Self::RemoveHook(h, id) => write!(f, "RemoveHook({h:?}, {id})"),
             #[cfg(feature = "static_output")]

@@ -124,7 +124,6 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         if rows.len() <= ps.rows && !ps.run_no_overflow {
             write_raw_lines(&mut *out, &rows, Some("\r"))?;
             drop(out);
-            ps.exit();
             *RUNMODE.lock() = RunMode::Uninitialized;
             return Ok(());
         }

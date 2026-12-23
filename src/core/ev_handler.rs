@@ -49,7 +49,6 @@ pub fn handle_event(
                 return;
             }
             p.run_hooks(Hook::PrePagerExit);
-            p.exit();
             is_exited.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Command::UserInput(InputEvent::Scroll(by)) => {
@@ -222,7 +221,6 @@ pub fn handle_event(
         Command::SetIncrementalSearchCondition(cb) => {
             p.search_state.incremental_search_condition = cb;
         }
-        Command::AddExitCallback(cb) => p.exit_callbacks.push(cb),
         Command::AddHook(hook, id, cb) => p.hooks.add_callback(hook, id, cb),
         Command::RemoveHook(hook, id) => {
             p.hooks.remove_callback(hook, id);
@@ -499,21 +497,6 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert!(!ps.run_no_overflow);
-    }
-
-    #[test]
-    fn add_exit_callback() {
-        let mut ps = PagerState::new().unwrap();
-        let ev = Command::AddExitCallback(Box::new(|| println!("Hello World")));
-        let mut command_queue = CommandQueue::new_zero();
-
-        handle_event(
-            ev,
-            &mut ps,
-            &mut command_queue,
-            &Arc::new(AtomicBool::new(false)),
-        );
-        assert_eq!(ps.exit_callbacks.len(), 1);
     }
 
     #[test]

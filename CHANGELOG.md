@@ -8,6 +8,8 @@ This file documents all changes made to the project and is updated before each r
   `DataSource::line` returns an owned `String`, so a source can compute or decode a line, or copy it out from behind a lock.
 * Add `ViewCursor`, a position in the text as a line and a row inside it, and `PagerState::view`.
 * Add `InputEvent::Scroll`, `InputEvent::GoToLine` and `InputEvent::GoToEnd`.
+* Add `Pager::map_keys`, `map_mice`, `map_resize` and `map_wild_event` for binding input, and `clear_keys`, `clear_mouse`, `clear_resize` and `clear_wild_event` for removing bindings
+  (`clear_keys(['*'])` / `clear_mouse(['*'])` clear every binding of that kind). `map_keys` takes a help text that is shown in the help screen.
 
 ### Changed (breaking)
 * The view is a `ViewCursor`, not an absolute display row, so opening a file, `G`, `<n>G`, scrolling and resizing no longer wait for the
@@ -20,6 +22,9 @@ This file documents all changes made to the project and is updated before each r
 * While a search is looking for its matches the prompt shows `searching |` with a turning spinner, and the match counter (`n/total`) replaces it once the background pass has seen the whole text.
   While it runs, `n` / `p` only see the matches found so far.
 * `1G` now goes to line 1 (it went to the bottom).
+* [#163](https://github.com/arijit79/minus/pull/163) The search prompt now uses [rustyline](https://docs.rs/rustyline) for reading the query, so its line editing and keybindings come from rustyline
+  instead of minus's own key handling. `rustyline` is only built with the `search` feature. As a result `SearchOpts` no longer has `ev`, `string`, `input_status`, `cursor_position`,
+  `word_index` and `search_char`, `InputStatus` is removed, and the incremental search condition now takes the current query as a second argument: `Fn(&SearchOpts, &str) -> bool`.
 
 ### Fixed
 * Horizontal scrolling no longer panics when the visible part of a line ends inside a multibyte character.
@@ -30,6 +35,16 @@ This file documents all changes made to the project and is updated before each r
 * `Pager::set_text`, `Pager::push_str` and `fmt::Write for Pager`, and the `SetData` / `AppendData` commands behind them: text is no longer
   copied into the pager. Put it in a `DataSource` (`InMemorySource` has `append`, `fmt::Write` and `From<&str>`) and use `Pager::set_data_source`.
 * `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.
+* All deprecated items:
+  * `Pager::set_exit_strategy` and the `ExitStrategy` enum. The default hook that exits the process runs as `PostPagerExit` hook id 1;
+    call `Pager::remove_hook(Hook::PostPagerExit, 1)` to keep the application running after the pager quits, and add your own `PostPagerExit` hooks (ids from 2) for cleanup.
+  * `Pager::add_exit_callback`, the `ExitCallbacks` type and the `AddExitCallback` command. Use a `PostPagerExit` hook instead.
+  * `PagerState::search_mode`. Use `PagerState::search_state.search_mode`.
+  * `InputEvent::NextMatch` and `InputEvent::PrevMatch`, along with `MoveToNextMatch` / `MoveToPrevMatch`. They are replaced by `InputEvent::GoToMatch(isize)`:
+    a positive value goes forward by that many matches and a negative one goes backward.
+  * The `InputClassifier` trait, `DefaultInputClassifier` and `Pager::set_input_classifier`. Bind keys with the `Pager::map_*` functions instead.
+  * `HashedEventRegister`'s `add_*_events`, `add_*_events_checked`, `remove_*_events`, `add_resize_event` and `insert_wild_event_matcher`, and its hasher generic.
+    Use `map_keys`, `map_mouse`, `map_resize` and `map_wild_event` (and the matching `clear_*`).
 
 ## v5.9.0 [2026-12-23]
 ### Added

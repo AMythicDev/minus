@@ -169,25 +169,6 @@ mod source_reformat {
     }
 }
 
-// Test exit callbacks function
-#[cfg(feature = "dynamic_output")]
-#[test]
-fn exit_callback() {
-    use crate::PagerState;
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, atomic::AtomicBool};
-
-    let mut ps = PagerState::new().unwrap();
-    let exited = Arc::new(AtomicBool::new(false));
-    let exited_within_callback = exited.clone();
-    ps.exit_callbacks.push(Box::new(move || {
-        exited_within_callback.store(true, Ordering::Relaxed);
-    }));
-    ps.exit();
-
-    assert!(exited.load(Ordering::Relaxed));
-}
-
 mod emit_events {
     // Check functions emit correct events on function calls
     use crate::{LineNumbers, Pager, minus_core::commands::Command, source::InMemorySource};

@@ -253,8 +253,6 @@ pub struct PagerState {
     pub(crate) prompt: String,
     /// Callbacks to run when inputs from user are received
     pub(crate) input_register: HashedEventRegister,
-    /// Functions to run when the pager quits
-    pub(crate) exit_callbacks: Vec<Box<dyn FnMut() + Send + Sync + 'static>>,
     /// Callbacks for hooks
     pub(crate) hooks: Hooks,
     /// The prompt that should be displayed to the user, formatted with the
@@ -318,7 +316,6 @@ impl PagerState {
             left_mark: 0,
             frozen_lines: 0,
             input_register: HashedEventRegister::default(),
-            exit_callbacks: Vec::with_capacity(5),
             hooks: Hooks::new(),
             message: None,
             screen: Screen::default(),
@@ -871,13 +868,6 @@ impl PagerState {
         let mut hooks = std::mem::take(&mut self.hooks);
         hooks.run_hooks(hook, self);
         self.hooks = hooks;
-    }
-
-    /// Runs the exit callbacks
-    pub(crate) fn exit(&mut self) {
-        for func in &mut self.exit_callbacks {
-            func();
-        }
     }
 
     /// How the text turns into rows right now. It reads the live number of lines, as the
