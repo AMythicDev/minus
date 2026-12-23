@@ -320,11 +320,11 @@ impl Pager {
     /// use minus::input::InputEvent;
     ///
     /// let pager = Pager::new();
-    /// pager.map_mouses(vec!["scroll:up"], |_, _| {
+    /// pager.map_mice(vec!["scroll:up"], |_, _| {
     ///     InputEvent::Scroll(-5)
     /// }).unwrap();
     /// ```
-    pub fn map_mouses<C, I, S>(&self, desc: I, cb: C) -> Result<(), MinusError>
+    pub fn map_mice<C, I, S>(&self, desc: I, cb: C) -> Result<(), MinusError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
