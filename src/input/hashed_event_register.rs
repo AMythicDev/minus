@@ -241,7 +241,7 @@ where
     /// let mut input_register = HashedEventRegister::default();
     ///
     /// input_register.add_key_events(&["down"], |_, ps| {
-    ///     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(1))
+    ///     InputEvent::Scroll(-1)
     /// });
     /// ```
     pub fn add_key_events(
@@ -293,7 +293,7 @@ where
     /// let mut input_register = HashedEventRegister::default();
     ///
     /// input_register.add_key_events_checked(&["down"], |_, ps| {
-    ///     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(1))
+    ///     InputEvent::Scroll(-1)
     /// }, false);
     /// ```
     pub fn add_key_events_checked(
@@ -370,7 +370,7 @@ where
     /// let mut input_register = HashedEventRegister::default();
     ///
     /// input_register.add_mouse_events(&["scroll:down"], |_, ps| {
-    ///     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))
+    ///     InputEvent::Scroll(-5)
     /// });
     /// ```
     pub fn add_mouse_events(
@@ -405,7 +405,7 @@ where
     /// let mut input_register = HashedEventRegister::default();
     ///
     /// input_register.add_mouse_events_checked(&["scroll:down"], |_, ps| {
-    ///     InputEvent::UpdateUpperMark(ps.upper_mark.saturating_sub(5))
+    ///     InputEvent::Scroll(-5)
     /// }, false);
     /// ```
     pub fn add_mouse_events_checked(

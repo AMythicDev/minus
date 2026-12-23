@@ -1,5 +1,44 @@
 # Changelog
+
 This file documents all changes made to the project and is updated before each release.
+
+## v6.0.0
+* Add `Pager::set_frozen_lines` to keep the first `n` lines (e.g. a header) fixed while the rest of the output scrolls beneath them.
+* Add the `DataSource` trait and `InMemorySource` / `FileSource`: minus reads the text lazily from a source instead of keeping its own copy,
+  so memory no longer grows with the size of the input. `Pager::set_data_source` takes a source; see the `custom-source` and `file-source` examples.
+  `DataSource::line` returns an owned `String`, so a source can compute or decode a line, or copy it out from behind a lock.
+* Add `ViewCursor`, a position in the text as a line and a row inside it, and `PagerState::view`.
+* Add `InputEvent::Scroll`, `InputEvent::GoToLine` and `InputEvent::GoToEnd`.
+
+### Changed (breaking)
+* `InMemorySource` is a shared handle: `clone()` gives another handle to the same text instead of a copy, and `append`, `replace` and `finish` take `&self`.
+  Give the pager one clone and keep another to feed it, from any thread, with no `Arc<Mutex<_>>`. `writeln!(&source, ..)` works without `mut`.
+* The view is a `ViewCursor`, not an absolute display row, so opening a file, `G`, `<n>G`, scrolling and resizing no longer wait for the
+  whole text to be read and wrapped. `PagerState::upper_mark` and `InputEvent::UpdateUpperMark` are removed; custom input classifiers
+  should use `InputEvent::Scroll(isize)`, `GoToLine(usize)` and `GoToEnd`.
+* `Selection` holds a `ViewCursor` instead of `absolute_row`.
+* `IncrementalSearchOpts::initial_upper_mark` and `lines_to_row_map` are replaced by `initial_view`.
+* At most 1,000,000 search matches are kept (about 16 MB), so a pattern that matches every line of a huge file can't use memory in proportion to it.
+  Past that the counter shows `?/1000000+`, and `n` / `p` don't wrap around.
+* While a search is looking for its matches the prompt shows `searching |` with a turning spinner, and the match counter (`n/total`) replaces it once the background pass has seen the whole text.
+  While it runs, `n` / `p` only see the matches found so far.
+* `1G` now goes to line 1 (it went to the bottom).
+
+### Fixed
+* Horizontal scrolling no longer panics when the visible part of a line ends inside a multibyte character.
+* A search no longer reports "Pattern not found" when the only match is on an earlier row of the line the view is in.
+* A search that is still looking for its first match no longer moves the view after the user has scrolled.
+
+### Removed
+* `Pager::set_text`, `Pager::push_str` and `fmt::Write for Pager`, and the `SetData` / `AppendData` commands behind them: text is no longer
+  copied into the pager. Put it in a `DataSource` (`InMemorySource` has `append`, `fmt::Write` and `From<&str>`) and use `Pager::set_data_source`.
+* `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.
+
+### Performance
+* A search on a large, wrapped text finds its first match about 5x faster, because lines that cannot match are no longer wrapped, and the
+  pager stays responsive while it scans.
+* Scans run in short slices between keypresses, and nothing is scanned at all while wrapping is on and no search is active.
+* `FileSource` keeps a sparse line index (one offset per 128 lines) instead of one per line: a 3M-line file needs about 4 MB of memory instead of 28 MB, at the cost of reading up to 128 lines to find one.
 
 ## v5.9.0 [2026-12-23]
 ### Added

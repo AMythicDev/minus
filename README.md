@@ -47,6 +47,9 @@ downloaded from the internet.
 - Highly configurable
     You can configure terminal key/mouse mappings, line numbers, bottom prompt line and more with a simple and clean API.
 - Good support for ANSI escape sequences
+- Pages text that doesn't fit in memory
+    minus never keeps a copy of your text. It reads the lines it needs from a [data source](https://docs.rs/minus/latest/minus/#data-sources), so a huge file or a
+    generated stream costs only the screen being drawn, and the first page shows up at once.
 - Both keyboard and mouse support
     Key bindings highly inspired by Vim and other modern text editors
 - Clutter free line numbering
@@ -88,10 +91,13 @@ cargo run --example <example name> --features=<required-features>
 
 # for example to try the `dyn_tokio` example
 cargo run --example dyn_tokio --features=dynamic_output,search
+
+# or page a file, or ten million generated lines, without loading anything
+cargo run --example file-source --features=dynamic_output -- /var/log/syslog
+cargo run --example custom-source --features=dynamic_output,search
 ```
 
 See [the docs](https://docs.rs/minus/latest/minus/#examples) for a summary of examples.
-
 
 ## Standard keyboard and mouse bindings
 

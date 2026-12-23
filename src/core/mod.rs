@@ -49,6 +49,12 @@ impl CommandQueue {
         self.0.push_back(value);
     }
 
+    /// Whether `value` is waiting in the queue
+    #[cfg(all(test, feature = "search"))]
+    pub fn contains(&self, value: &Command) -> bool {
+        self.0.contains(value)
+    }
+
     /// Pop the next commands for processing
     pub fn pop_front(&mut self) -> Option<Command> {
         self.0.pop_front()

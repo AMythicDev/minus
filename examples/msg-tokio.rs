@@ -1,14 +1,18 @@
 use minus::error::MinusError;
-use std::time::Duration;
+use minus::source::InMemorySource;
+use std::{fmt::Write, time::Duration};
 use tokio::{join, task::spawn_blocking, time::sleep};
 
 #[tokio::main]
 async fn main() -> Result<(), MinusError> {
+    let source = InMemorySource::new();
+
     let output = minus::Pager::new();
+    output.set_data_source(source.clone())?;
 
     let increment = async {
         for i in 0..=10_u32 {
-            output.push_str(format!("{}\n", i))?;
+            writeln!(&source, "{i}")?;
             sleep(Duration::from_millis(100)).await;
         }
         output.send_message("No more output to come")?;

@@ -43,6 +43,16 @@ path = "examples/dyn_tokio.rs"
 required-features = ["dynamic_output"]
 
 [[example]]
+name = "custom-source"
+path = "examples/custom-source.rs"
+required-features = ["dynamic_output"]
+
+[[example]]
+name = "file-source"
+path = "examples/file-source.rs"
+required-features = ["dynamic_output"]
+
+[[example]]
 name = "less-rs"
 path = "examples/less-rs.rs"
 required-features = ["dynamic_output"]

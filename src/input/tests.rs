@@ -10,7 +10,6 @@ use crossterm::event::{
 #[allow(clippy::too_many_lines)]
 fn test_kb_nav() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -23,7 +22,7 @@ fn test_kb_nav() {
         });
 
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark + 1)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -36,7 +35,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark - 1)),
+            Some(InputEvent::Scroll(-1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -49,7 +48,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(0)),
+            Some(InputEvent::GoToLine(0)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -63,7 +62,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
-            Some(InputEvent::UpdateUpperMark(8)),
+            Some(InputEvent::Scroll(-4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -76,7 +75,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -89,7 +88,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -102,7 +101,7 @@ fn test_kb_nav() {
             state: KeyEventState::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX - 1)),
+            Some(InputEvent::GoToEnd),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -116,7 +115,7 @@ fn test_kb_nav() {
         });
         assert_eq!(
             // rows is 5, therefore upper_mark = upper_mark - rows -1
-            Some(InputEvent::UpdateUpperMark(16)),
+            Some(InputEvent::Scroll(4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -131,7 +130,7 @@ fn test_kb_nav() {
         });
         // Rows is 5 and upper_mark is at 12 so result should be 14
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(14)),
+            Some(InputEvent::Scroll(2)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -146,7 +145,7 @@ fn test_kb_nav() {
         });
         // Rows is 5 and upper_mark is at 12 so result should be 10
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(10)),
+            Some(InputEvent::Scroll(-2)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -160,7 +159,7 @@ fn test_kb_nav() {
         });
         // rows is 5, therefore upper_mark = upper_mark - rows -1
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(16)),
+            Some(InputEvent::Scroll(4)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -174,7 +173,7 @@ fn test_kb_nav() {
         });
         // therefore upper_mark += 1
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(13)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -184,14 +183,16 @@ fn test_kb_nav() {
 fn test_kb_nav_content_rows_with_frozen_header() {
     let mut pager = PagerState::new().unwrap();
     pager.rows = 10;
-    pager.screen.orig_text = (0..30).fold(String::new(), |mut text, i| {
-        use std::fmt::Write as _;
-        let _ = writeln!(text, "line {i}");
-        text
-    });
+    pager.data_source = Box::new((0..30).fold(
+        crate::source::InMemorySource::new(),
+        |mut text, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "line {i}");
+            text
+        },
+    ));
     pager.reformat_display();
     pager.frozen_lines = 2;
-    pager.upper_mark = 10;
     // rows - prompt - frozen = 10 - 1 - 2 = 7 content rows, half page = 3
     let key = |code, modifiers| {
         Event::Key(KeyEvent {
@@ -206,31 +207,31 @@ fn test_kb_nav_content_rows_with_frozen_header() {
         pager
             .input_classifier
             .classify_input(key(KeyCode::PageDown, KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(17))
+        Some(InputEvent::Scroll(7))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::PageUp, KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(3))
+        Some(InputEvent::Scroll(-7))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char('d'), KeyModifiers::CONTROL), &pager),
-        Some(InputEvent::UpdateUpperMark(13))
+        Some(InputEvent::Scroll(3))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char('u'), KeyModifiers::CONTROL), &pager),
-        Some(InputEvent::UpdateUpperMark(7))
+        Some(InputEvent::Scroll(-3))
     );
     assert_eq!(
         pager
             .input_classifier
             .classify_input(key(KeyCode::Char(' '), KeyModifiers::NONE), &pager),
-        Some(InputEvent::UpdateUpperMark(17))
+        Some(InputEvent::Scroll(7))
     );
 }
 
@@ -256,7 +257,6 @@ fn test_restore_prompt() {
 #[test]
 fn test_mouse_nav() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
     {
@@ -268,7 +268,7 @@ fn test_mouse_nav() {
         });
 
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark + 5)),
+            Some(InputEvent::Scroll(5)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -281,7 +281,7 @@ fn test_mouse_nav() {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(pager.upper_mark - 5)),
+            Some(InputEvent::Scroll(-5)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -338,11 +338,10 @@ fn test_saturation() {
         });
         // PagerState for local use
         let mut pager = PagerState::new().unwrap();
-        pager.upper_mark = usize::MAX;
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MAX)),
+            Some(InputEvent::Scroll(1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -356,11 +355,10 @@ fn test_saturation() {
         });
         // PagerState for local use
         let mut pager = PagerState::new().unwrap();
-        pager.upper_mark = usize::MIN;
         pager.line_numbers = LineNumbers::Enabled;
         pager.rows = 5;
         assert_eq!(
-            Some(InputEvent::UpdateUpperMark(usize::MIN)),
+            Some(InputEvent::Scroll(-1)),
             pager.input_classifier.classify_input(ev, &pager)
         );
     }
@@ -369,7 +367,6 @@ fn test_saturation() {
 #[test]
 fn test_misc_events() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -466,7 +463,6 @@ fn test_misc_events() {
 #[cfg(feature = "search")]
 fn test_search_bindings() {
     let mut pager = PagerState::new().unwrap();
-    pager.upper_mark = 12;
     pager.line_numbers = LineNumbers::Enabled;
     pager.rows = 5;
 
@@ -566,9 +562,7 @@ fn test_help_key() {
 
     // Register-level help lists every key bound to a description
     let mut reg = HashedEventRegister::with_default_hasher();
-    reg.add_described_key_events(&["j", "down"], "scroll down", |_, _| {
-        InputEvent::UpdateUpperMark(1)
-    });
+    reg.add_described_key_events(&["j", "down"], "scroll down", |_, _| InputEvent::Scroll(1));
     let help = reg.format_help();
     assert!(help.contains("j, Down") || help.contains("Down, j"));
     assert!(help.contains("scroll down"));

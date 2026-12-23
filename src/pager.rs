@@ -6,9 +6,9 @@ use crate::{
     hooks::{Hook, HookCallback},
     input,
     minus_core::commands::Command,
+    source::DataSource,
 };
 use crossbeam_channel::{Receiver, Sender};
-use std::fmt;
 
 #[cfg(feature = "search")]
 use crate::search::SearchOpts;
@@ -26,20 +26,20 @@ use crate::search::SearchOpts;
 ///
 /// before or while the pager is running.
 ///
-/// [`Pager`] also implements the [`std::fmt::Write`] trait which means you can directly call [`write!`] and
-/// [`writeln!`] macros on it. For example, you can easily do this
+/// [`Pager`] never holds the text itself — the text lives in a [`DataSource`]
+/// which the application owns and feeds by its own means. Hand the source over with
+/// [`Pager::set_data_source`] and minus reads lines from it on demand. For example, you can
+/// feed a source while the pager runs:
 ///
 /// ```
-/// use minus::Pager;
-/// use std::fmt::Write;
+/// use minus::{Pager, source::InMemorySource};
 ///
-/// const WHO: &str = "World";
+/// let source = InMemorySource::new();
 /// let mut pager = Pager::new();
 ///
-/// // This appends `Hello World` to the end of minus's buffer
-/// writeln!(pager, "Hello {WHO}").unwrap();
-/// // which is also equivalent to writing this
-/// pager.push_str(format!("Hello {WHO}\n")).unwrap();
+/// // minus reads lines from this source; the app feeds it through its own means
+/// pager.set_data_source(source.clone()).unwrap();
+/// source.append("Hello World\n");
 #[derive(Clone)]
 pub struct Pager {
     pub(crate) tx: Sender<Command>,
@@ -59,32 +59,14 @@ impl Pager {
         Self { tx, rx }
     }
 
-    /// Set the output text to this `t`
+    /// Set the [`DataSource`] the pager reads text from
     ///
-    /// Note that unlike [`Pager::push_str`], this replaces the original text.
-    /// If you want to append text, use the [`Pager::push_str`] function or the
-    /// [`write!`]/[`writeln!`] macros
-    ///
-    /// # Errors
-    /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
-    /// could not be sent to the receiver
-    ///
-    /// # Example
-    /// ```
-    /// let pager = minus::Pager::new();
-    /// pager.set_text("This is a line").expect("Failed to send data to the pager");
-    /// ```
-    pub fn set_text(&self, s: impl Into<String>) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::SetData(s.into()))?)
-    }
-
-    /// Appends text to the pager output.
-    ///
-    /// You can also use [`write!`]/[`writeln!`] macros to append data to the pager.
-    /// The implementation basically calls this function internally. One difference
-    /// between using the macros and this function is that this does not require `Pager`
-    /// to be declared mutable while in order to use the macros, you need to declare
-    /// the `Pager` as mutable.
+    /// The source becomes the single storage of the text: minus reads lines from it on demand
+    /// and never writes text into it. Sources that grow over time (dynamic feeds) are fed by
+    /// the application itself through its own means; minus notices new data while the pager
+    /// runs. An [`InMemorySource`](crate::source::InMemorySource) is a shared handle: give the
+    /// pager a clone and keep the original to feed it. A source of your own that is shared across
+    /// threads can be wrapped in an `Arc<Mutex<_>>`, which implements [`DataSource`] too.
     ///
     /// # Errors
     /// This function will return a [`Err(MinusError::Communication)`](MinusError::Communication) if the data
@@ -92,15 +74,13 @@ impl Pager {
     ///
     /// # Example
     /// ```
-    /// use std::fmt::Write;
+    /// use minus::{Pager, source::InMemorySource};
     ///
-    /// let mut pager = minus::Pager::new();
-    /// pager.push_str("This is some text").expect("Failed to send data to the pager");
-    /// // This is same as above
-    /// write!(pager, "This is some text").expect("Failed to send data to the pager");
+    /// let pager = Pager::new();
+    /// pager.set_data_source(InMemorySource::from("Hello\nWorld\n")).expect("Failed to send data to the pager");
     /// ```
-    pub fn push_str(&self, s: impl Into<String>) -> Result<(), MinusError> {
-        Ok(self.tx.send(Command::AppendData(s.into()))?)
+    pub fn set_data_source<S: DataSource>(&self, source: S) -> Result<(), MinusError> {
+        Ok(self.tx.send(Command::SetDataSource(Box::new(source)))?)
     }
 
     /// Set line number configuration for the pager
@@ -473,12 +453,6 @@ impl Pager {
 impl Default for Pager {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl fmt::Write for Pager {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.push_str(s).map_err(|_| fmt::Error)
     }
 }
 

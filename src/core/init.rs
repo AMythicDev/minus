@@ -21,6 +21,8 @@ use crate::{
     },
 };
 
+#[cfg(feature = "dynamic_output")]
+use super::commands::IoCommand;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use crossterm::event;
 use std::{
@@ -34,8 +36,12 @@ use std::{
 #[cfg(feature = "search")]
 use parking_lot::Condvar;
 use parking_lot::Mutex;
+#[cfg(feature = "dynamic_output")]
+use parking_lot::MutexGuard;
 
-use super::{CommandQueue, RUNMODE, utils::display::draw_for_change};
+use super::{CommandQueue, RUNMODE};
+#[cfg(feature = "dynamic_output")]
+use crate::state::SCAN_SLICE;
 
 /// The main entry point of minus
 ///
@@ -96,15 +102,27 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         let mut out = output_sink.lock();
         // If output sink is not a tty, write everything and quit
         if !out.is_tty() {
-            write_raw_lines(&mut *out, &[ps.screen.orig_text], None)?;
+            let lines: Vec<String> = (0..ps.data_source.line_count())
+                .filter_map(|idx| ps.data_source.line(idx))
+                .collect();
+            write_raw_lines(&mut *out, &lines, None)?;
             drop(out);
             *RUNMODE.lock() = RunMode::Uninitialized;
             return Ok(());
         }
         // If number of lines of text is less than available rows, write everything and quit
         // unless run_no_overflow is set to true
-        if ps.screen.formatted_lines_count() <= ps.rows && !ps.run_no_overflow {
-            write_raw_lines(&mut *out, &ps.screen.formatted_lines, Some("\r"))?;
+        let rows: Vec<String> = crate::screen::rows_from(
+            ps.data_source.as_ref(),
+            &ps.layout(),
+            crate::ViewCursor::TOP,
+            ps.rows + 1,
+        )
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+        if rows.len() <= ps.rows && !ps.run_no_overflow {
+            write_raw_lines(&mut *out, &rows, Some("\r"))?;
             drop(out);
             ps.exit();
             *RUNMODE.lock() = RunMode::Uninitialized;
@@ -205,9 +223,9 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
 /// Then it will be do some checks if it is really necessory to redraw the screen
 /// and redraw if it event requires it to do so.
 ///
-/// For example if all rows in a terminal aren't filled and a
-/// [`AppendData`](super::commands::Command::AppendData) event occurs, it is absolutely necessary to
-/// update the screen immediately; while if all rows are filled, we can omit to redraw the screen.
+/// For example if all rows in a terminal aren't filled and the data source grows, it is
+/// absolutely necessary to update the screen immediately; while if the page doesn't reach the
+/// end of the text, we can omit to redraw the screen.
 #[allow(clippy::too_many_lines)]
 fn start_reactor(
     rx: &Receiver<Command>,
@@ -220,14 +238,11 @@ fn start_reactor(
 
     {
         let mut p = ps.lock();
-        let mut out_lock = output_sink.lock();
-
-        draw_full(&mut *out_lock, &mut p)?;
-        p.run_hooks(Hook::PostPagerStart);
-
         if p.follow_output {
-            draw_for_change(&mut *out_lock, &mut p, &mut (usize::MAX - 1))?;
+            p.go_to_end();
         }
+        draw_full(&mut *output_sink.lock(), &mut p)?;
+        p.run_hooks(Hook::PostPagerStart);
     }
 
     let run_mode = *RUNMODE.lock();
@@ -243,14 +258,20 @@ fn start_reactor(
                 break;
             }
 
-            let next_command = if command_queue.is_empty() {
-                rx.recv()
+            let scanning = ps.lock().scan_job.is_some();
+            let next_command = if !command_queue.is_empty() {
+                Some(command_queue.pop_front().unwrap())
+            } else if scanning {
+                // Don't wait: the scan has work to do between the commands
+                rx.try_recv().ok()
             } else {
-                Ok(command_queue.pop_front().unwrap())
+                // A timeout instead of a blocking receive so that changes in the data source
+                // are polled while waiting for commands
+                rx.recv_timeout(std::time::Duration::from_millis(100)).ok()
             };
 
             let mut p = ps.lock();
-            if let Ok(Command::Io(ic)) = next_command {
+            if let Some(Command::Io(ic)) = next_command {
                 use crate::minus_core::ev_handler::handle_io_command;
 
                 handle_io_command(
@@ -261,8 +282,28 @@ fn start_reactor(
                     #[cfg(feature = "search")]
                     input_thread_running,
                 )?;
-            } else if let Ok(command) = next_command {
+            } else if let Some(command) = next_command {
                 handle_event(command, &mut p, &mut command_queue, is_exited);
+            }
+
+            if command_queue.is_empty() {
+                if p.scan_job.is_some() {
+                    p.step_scan(Some(SCAN_SLICE), &mut command_queue);
+                } else if p.source_changed(p.data_source.as_ref()) {
+                    // The source differs from what minus has scanned: scan what changed
+                    let old_count = p.screen.line_count;
+                    p.refresh_from_source();
+                    if p.follow_output && p.go_to_end() {
+                        p.run_hooks(Hook::EofReached);
+                    }
+                    if p.follow_output || p.growth_is_on_screen(old_count) {
+                        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+                    }
+                }
+            }
+            if p.scan_job.is_some() {
+                // The input thread needs the state to classify keys: let it in before the next slice
+                MutexGuard::unlock_fair(p);
             }
         },
         #[cfg(feature = "static_output")]
@@ -303,6 +344,8 @@ fn start_reactor(
                 } else if let Ok(command) = next_command {
                     handle_event(command, &mut p, &mut command_queue, is_exited);
                 }
+                // Nothing else runs in static mode, so scans don't need slicing
+                p.finish_scan_with(&mut command_queue);
             }
         }
         RunMode::Uninitialized => panic!(
