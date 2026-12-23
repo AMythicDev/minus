@@ -6,6 +6,8 @@ use crate::{
     search::{SearchMode, SearchOpts},
 };
 
+#[cfg(feature = "search")]
+use crate::scan::SEARCH_SPINNER;
 use crate::{
     LineNumbers, OutputSink,
     cursor::ViewCursor,
@@ -16,7 +18,8 @@ use crate::{
         self, CommandQueue,
         utils::display::{self},
     },
-    screen::{RowLayout, ScanStats, Screen, rows_from, scan_range},
+    scan::{ScanCtx, ScanJob},
+    screen::{RowLayout, Screen, rows_from},
     source::{DataSource, InMemorySource},
 };
 use crossterm::terminal;
@@ -25,15 +28,11 @@ use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::{
     borrow::Cow,
-    ops::Range,
     sync::{Arc, atomic::AtomicBool},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use crate::minus_core::{
-    commands::{Command, IoCommand},
-    ev_handler::handle_event,
-};
+use crate::minus_core::{commands::Command, ev_handler::handle_event};
 use crossbeam_channel::Receiver;
 
 #[cfg(feature = "search")]
@@ -98,94 +97,10 @@ pub struct Selection {
     pub col: usize,
 }
 
-/// Lines scanned between two checks of the clock
-const SCAN_CHUNK: usize = 512;
-/// How long one slice of a scan may take, so keys are handled in between
-#[cfg(feature = "dynamic_output")]
-pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
-/// Least time between two redraws of the prompt while a scan runs
-const SCAN_REDRAW: Duration = Duration::from_millis(100);
-/// The frames of the indicator shown while a search looks for its first match
-#[cfg(feature = "search")]
-const SEARCH_SPINNER: [char; 4] = ['|', '/', '-', '\\'];
 /// Most search matches that are kept, so a pattern that matches everything in a huge text
 /// can't use memory in proportion to it: 16 MB at 16 bytes a match
 #[cfg(feature = "search")]
 pub(crate) const MAX_MATCHES: usize = 1_000_000;
-
-/// A pass over the source that runs in slices
-///
-/// It learns what only a look at the whole text can tell (the longest line, the rows matching
-/// a search) and nothing the screen needs to be drawn, so the view never waits for it. A full
-/// job starts at the view's line and then wraps around to the lines before it, so a search
-/// finds the match after the view first.
-pub(crate) struct ScanJob {
-    next_line: usize,
-    /// End of the part being scanned
-    end_line: usize,
-    /// The part to scan when this one is done
-    then: Option<Range<usize>>,
-    /// The number of lines the job is laid out for, which sets the width of the line numbers
-    line_count: usize,
-    /// Move to the first match at or after the view as soon as one is found
-    #[cfg(feature = "search")]
-    jump: bool,
-    /// Whether the job finds the matches of the search term from scratch, which is when the
-    /// prompt says it is searching
-    #[cfg(feature = "search")]
-    searching: bool,
-    /// Whether it is scanning the part before the view
-    #[cfg(feature = "search")]
-    wrapped: bool,
-    /// The matches of the part before the view, which sort before all the others and are
-    /// put in front of them when the scan is done
-    #[cfg(feature = "search")]
-    wrapped_idx: Vec<ViewCursor>,
-    last_redraw: Instant,
-    /// How many times the prompt was redrawn during the scan, which turns the spinner
-    #[cfg(feature = "search")]
-    ticks: usize,
-}
-
-impl ScanJob {
-    fn new(range: Range<usize>, then: Option<Range<usize>>, line_count: usize) -> Self {
-        Self {
-            next_line: range.start,
-            end_line: range.end,
-            then,
-            line_count,
-            #[cfg(feature = "search")]
-            jump: false,
-            #[cfg(feature = "search")]
-            searching: false,
-            #[cfg(feature = "search")]
-            wrapped: false,
-            #[cfg(feature = "search")]
-            wrapped_idx: Vec::new(),
-            last_redraw: Instant::now(),
-            #[cfg(feature = "search")]
-            ticks: 0,
-        }
-    }
-
-    /// Move on to the next part once the current one is scanned
-    const fn advance(&mut self) {
-        if self.next_line >= self.end_line
-            && let Some(part) = self.then.take()
-        {
-            self.next_line = part.start;
-            self.end_line = part.end;
-            #[cfg(feature = "search")]
-            {
-                self.wrapped = true;
-            }
-        }
-    }
-
-    const fn is_done(&self) -> bool {
-        self.next_line >= self.end_line && self.then.is_none()
-    }
-}
 
 /// What the pager saves while the help screen is shown, to put back when it is closed
 pub(crate) struct HelpState {
@@ -392,14 +307,7 @@ impl PagerState {
 
     /// Run the scan in progress to its end
     pub(crate) fn finish_scan(&mut self) {
-        self.finish_scan_with(&mut CommandQueue::new_zero());
-    }
-
-    /// Run the scan in progress to its end, queueing what it asks for
-    pub(crate) fn finish_scan_with(&mut self, command_queue: &mut CommandQueue) {
-        while self.scan_job.is_some() {
-            self.step_scan(None, command_queue);
-        }
+        self.step_scan(None, &mut CommandQueue::new_zero());
     }
 
     /// Whether anything needs the whole text to be read
@@ -451,7 +359,7 @@ impl PagerState {
             let mut job = ScanJob::new(start..count, Some(0..start + 1), count);
             #[cfg(feature = "search")]
             {
-                job.searching = self.search_state.search_term.is_some();
+                job.search.searching = self.search_state.search_term.is_some();
             }
             self.scan_job = Some(job);
         }
@@ -464,10 +372,8 @@ impl PagerState {
     pub(crate) fn begin_search_rescan(&mut self) {
         self.begin_rescan();
         if let Some(job) = &mut self.scan_job {
-            job.jump = true;
+            job.search.jump = true;
         }
-        // Show that the search is looking for its first match
-        self.format_prompt();
     }
 
     /// Pick up what was appended to the source since the last scan
@@ -535,153 +441,21 @@ impl PagerState {
         let Some(mut job) = self.scan_job.take() else {
             return true;
         };
-        let started = Instant::now();
-        #[cfg(feature = "search")]
-        let mut moved = false;
-
-        loop {
-            job.advance();
-            if job.is_done() {
-                break;
-            }
-            let to = (job.next_line + SCAN_CHUNK).min(job.end_line);
-            self.scan_chunk(&mut job, to);
-            job.next_line = to;
+        let mut ctx = ScanCtx {
+            source: self.data_source.as_ref(),
+            line_numbers: self.line_numbers,
+            cols: self.cols,
             #[cfg(feature = "search")]
-            {
-                moved |= self.jump_to_match(&mut job);
-                // Past the cap nothing is learnt but the longest line, which only a text that
-                // is not wrapped needs
-                if self.search_state.matches_capped && self.screen.line_wrapping {
-                    job.next_line = job.end_line;
-                    job.then = None;
-                }
-            }
-            if budget.is_some_and(|b| started.elapsed() >= b) {
-                break;
-            }
-        }
-
-        #[cfg(feature = "search")]
-        if moved {
-            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
-        }
-        if job.is_done() {
-            self.finish_job(
-                command_queue,
-                #[cfg(feature = "search")]
-                &mut job,
-            );
-            return true;
-        }
-        if job.last_redraw.elapsed() >= SCAN_REDRAW {
-            job.last_redraw = Instant::now();
+            view: self.view,
+            screen: &mut self.screen,
             #[cfg(feature = "search")]
-            {
-                job.ticks += 1;
-            }
-            command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
-        }
-        self.scan_job = Some(job);
-        self.format_prompt();
-        false
-    }
-
-    /// Scan lines `job.next_line..to` into the screen's statistics
-    #[cfg_attr(not(feature = "search"), allow(clippy::needless_pass_by_ref_mut))]
-    fn scan_chunk(&mut self, job: &mut ScanJob, to: usize) {
-        let layout = RowLayout::new(
-            self.line_numbers,
-            self.cols,
-            self.screen.line_wrapping,
-            job.line_count,
-            #[cfg(feature = "search")]
-            self.search_state.search_term.as_ref(),
-        );
-        let mut stats = ScanStats {
-            max_line_length: self.screen.max_line_length,
-            #[cfg(feature = "search")]
-            matches: Vec::new(),
+            search: &mut self.search_state,
         };
-        scan_range(
-            self.data_source.as_ref(),
-            &layout,
-            job.next_line,
-            to,
-            &mut stats,
-        );
-        self.screen.max_line_length = stats.max_line_length;
-        #[cfg(feature = "search")]
-        self.keep_matches(job, stats.matches);
-    }
-
-    /// Add the matches of a chunk to the ones that are kept, up to `max_matches`
-    #[cfg(feature = "search")]
-    fn keep_matches(&mut self, job: &mut ScanJob, mut found: Vec<ViewCursor>) {
-        let kept = self.search_state.search_idx.len() + job.wrapped_idx.len();
-        let room = self.search_state.max_matches.saturating_sub(kept);
-        if found.len() > room {
-            found.truncate(room);
-            self.search_state.matches_capped = true;
-        }
-        if job.wrapped {
-            job.wrapped_idx.append(&mut found);
-        } else {
-            self.search_state.search_idx.append(&mut found);
-        }
-    }
-
-    /// Move to the first match at or after the view, once there is one
-    ///
-    /// Returns whether the view moved.
-    #[cfg(feature = "search")]
-    fn jump_to_match(&mut self, job: &mut ScanJob) -> bool {
-        if !job.jump {
-            return false;
-        }
-        let idx = &self.search_state.search_idx;
-        // Past the end the search wraps to the first match, which the scan has seen by the time
-        // it is back at the start
-        let found = idx
-            .get(idx.partition_point(|at| *at < self.view))
-            .or_else(|| job.wrapped_idx.first())
-            .copied();
-        let Some(found) = found else {
-            return false;
-        };
-        job.jump = false;
-        self.search_state.current_match = Some(found);
-        self.search_state.current_index = None;
-        self.view = found;
-        true
-    }
-
-    /// Wrap up a job whose lines are all scanned
-    fn finish_job(
-        &mut self,
-        command_queue: &mut CommandQueue,
-        #[cfg(feature = "search")] job: &mut ScanJob,
-    ) {
-        #[cfg(feature = "search")]
-        {
-            // The part before the view sorts first. The view's own line was scanned in both
-            // parts, so its rows are there twice.
-            let idx = &mut self.search_state.search_idx;
-            idx.splice(0..0, job.wrapped_idx.drain(..));
-            idx.dedup();
-
-            if job.jump {
-                command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
-            }
-            // Now that every match is known, so is the number of the current one. Past the cap
-            // the matches before the view were not kept, so it is not known.
-            let at = self.search_state.current_match.unwrap_or(self.view);
-            self.search_state.current_index = (!idx.is_empty()
-                && !self.search_state.matches_capped)
-                .then(|| idx.partition_point(|m| *m < at));
-        }
+        let (done, jump) = job.step(&mut ctx, budget, command_queue);
+        self.view = jump.unwrap_or(self.view);
+        self.scan_job = (!done).then_some(job);
         self.format_prompt();
-        command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
+        done
     }
 
     /// Checks whether the data source changed since the last scan
@@ -724,10 +498,10 @@ impl PagerState {
         #[cfg(feature = "search")]
         let mut search_str = String::new();
         #[cfg(feature = "search")]
-        if let Some(job) = self.scan_job.as_ref().filter(|job| job.searching) {
+        if let Some(job) = self.scan_job.as_ref().filter(|job| job.search.searching) {
             // The matches are not all known until the scan is done: show that it is looking
             // and then the result, instead of numbers that would change
-            let frame = SEARCH_SPINNER[job.ticks % SEARCH_SPINNER.len()];
+            let frame = SEARCH_SPINNER[job.search.ticks % SEARCH_SPINNER.len()];
             write!(search_str, " searching {frame} ").unwrap();
         } else if !self.search_state.search_idx.is_empty() {
             let at = self
@@ -973,30 +747,27 @@ impl PagerState {
 
     /// Put the view at `view`, as near as the text allows. Returns whether that is the end.
     pub(crate) fn set_view(&mut self, view: ViewCursor) -> bool {
-        self.stop_search_jump();
+        // Leave the view where the user put it: a search still looking for its first match
+        // must not move it later
+        #[cfg(feature = "search")]
+        if let Some(job) = &mut self.scan_job {
+            job.search.jump = false;
+        }
         self.view = view;
         self.settle_view();
         self.is_at_eof()
-    }
-
-    /// Leave the view where the user put it: a search that is still looking for its first
-    /// match must not move it later
-    #[cfg_attr(
-        not(feature = "search"),
-        allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)
-    )]
-    const fn stop_search_jump(&mut self) {
-        #[cfg(feature = "search")]
-        if let Some(job) = &mut self.scan_job {
-            job.jump = false;
-        }
     }
 
     /// Scroll the view by `by` rows, up when negative
     ///
     /// Returns the rows it actually moved (with the same sign) and whether it is at the end.
     pub(crate) fn scroll_view(&mut self, by: isize) -> (isize, bool) {
-        self.stop_search_jump();
+        // Leave the view where the user put it: a search still looking for its first match
+        // must not move it later
+        #[cfg(feature = "search")]
+        if let Some(job) = &mut self.scan_job {
+            job.search.jump = false;
+        }
         let from = self.settle_view();
         let layout = self.layout();
         let src = self.data_source.as_ref();
@@ -1316,16 +1087,6 @@ impl PagerState {
         .into_iter()
         .map(|(_, row)| row)
         .collect()
-    }
-
-    /// Make the scan in progress think the prompt was last redrawn a second ago
-    #[cfg(feature = "search")]
-    pub(crate) fn age_scan_redraw(&mut self) {
-        if let Some(job) = &mut self.scan_job {
-            job.last_redraw = Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .expect("the clock has run for more than a second");
-        }
     }
 
     /// The display row the view is at

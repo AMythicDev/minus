@@ -41,7 +41,7 @@ use parking_lot::MutexGuard;
 
 use super::{CommandQueue, RUNMODE};
 #[cfg(feature = "dynamic_output")]
-use crate::state::SCAN_SLICE;
+use crate::scan::SCAN_SLICE;
 
 /// The main entry point of minus
 ///
@@ -344,7 +344,7 @@ fn start_reactor(
                     handle_event(command, &mut p, &mut command_queue, is_exited);
                 }
                 // Nothing else runs in static mode, so scans don't need slicing
-                p.finish_scan_with(&mut command_queue);
+                p.step_scan(None, &mut command_queue);
             }
         }
         RunMode::Uninitialized => panic!(

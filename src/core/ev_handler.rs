@@ -748,7 +748,7 @@ mod tests {
             "{}",
             ps.displayed_prompt
         );
-        ps.finish_scan_with(&mut command_queue);
+        ps.step_scan(None, &mut command_queue);
 
         assert_eq!(ps.mark(), 2);
         assert!(command_queue.contains(&Command::Io(IoCommand::RedrawDisplay)));
@@ -778,7 +778,7 @@ mod tests {
             &mut ps,
             &mut command_queue,
         );
-        ps.finish_scan_with(&mut command_queue);
+        ps.step_scan(None, &mut command_queue);
 
         assert_eq!(ps.search_state.search_idx, []);
         assert_eq!(ps.mark(), 1);

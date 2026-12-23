@@ -726,7 +726,7 @@ mod state {
         // The spinner turns with each redraw of the prompt
         let mut queue = crate::minus_core::CommandQueue::new_zero();
         for frame in ["/", "-", "\\", "|"] {
-            ps.age_scan_redraw();
+            ps.scan_job.as_mut().unwrap().last_redraw -= Duration::from_secs(1);
             ps.step_scan(Some(Duration::ZERO), &mut queue);
             assert!(
                 ps.displayed_prompt
@@ -754,7 +754,7 @@ mod state {
         );
 
         // Then the result takes its place
-        ps.finish_scan_with(&mut queue);
+        ps.step_scan(None, &mut queue);
         assert!(
             ps.displayed_prompt.contains(" 1/1 "),
             "{}",
@@ -844,13 +844,13 @@ mod state {
         ps.go_to_line(4000);
         let mut queue = crate::minus_core::CommandQueue::new_zero();
         ps.begin_search_rescan();
-        ps.finish_scan_with(&mut queue);
+        ps.step_scan(None, &mut queue);
         // Nothing at or after line 4000: it comes back to the first match
         assert_eq!(ps.view.line, 12);
 
         ps.search_state.search_term = regex::Regex::new("abs(ent)").ok();
         ps.begin_search_rescan();
-        ps.finish_scan_with(&mut queue);
+        ps.step_scan(None, &mut queue);
         assert!(queue.contains(&Command::SendMessage("Pattern not found".to_string())));
     }
 
@@ -907,7 +907,7 @@ mod state {
 
             let mut queue = crate::minus_core::CommandQueue::new_zero();
             ps.begin_search_rescan();
-            ps.finish_scan_with(&mut queue);
+            ps.step_scan(None, &mut queue);
 
             let found = ViewCursor {
                 line: before,
@@ -930,7 +930,7 @@ mod state {
 
         ps.scroll_view(3);
         let scrolled = ps.view;
-        ps.finish_scan_with(&mut queue);
+        ps.step_scan(None, &mut queue);
         assert_eq!(ps.view, scrolled, "the view stays where the user put it");
         assert_eq!(ps.search_state.search_idx.len(), 1);
         assert!(
@@ -954,7 +954,7 @@ mod state {
             ps.displayed_prompt
         );
 
-        ps.finish_scan_with(&mut queue);
+        ps.step_scan(None, &mut queue);
         let total = ps.search_state.search_idx.len();
         assert!(
             ps.displayed_prompt.contains(&format!(" 1/{total} ")),

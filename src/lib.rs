@@ -253,6 +253,7 @@ pub mod input;
 #[path = "core/mod.rs"]
 mod minus_core;
 mod pager;
+mod scan;
 pub mod screen;
 #[cfg(feature = "search")]
 #[cfg_attr(docsrs, doc(cfg(feature = "search")))]
