@@ -247,18 +247,18 @@ mod scan {
             scan_range(&source, &layout, 0, source.line_count(), &mut stats);
 
             // The rows that match when every line is wrapped
-            let mut want = std::collections::BTreeSet::new();
+            let mut want = Vec::new();
             for idx in 0..source.line_count() {
                 let line = source.line(idx).unwrap();
                 for (row, text) in
                     format_line(&line, 1, idx, LineNumbers::Disabled, 12, true).enumerate()
                 {
                     if term.is_match(&text.to_string()) {
-                        want.insert(ViewCursor { line: idx, row });
+                        want.push(ViewCursor { line: idx, row });
                     }
                 }
             }
-            assert_eq!(stats.search_idx, want, "{pattern}");
+            assert_eq!(stats.matches, want, "{pattern}");
         }
     }
 
@@ -280,7 +280,7 @@ mod scan {
         let mut stats = ScanStats::default();
         scan_range(&source, &layout, 0, 4, &mut stats);
         // Each row is matched on its own text, and it is the row that is the match
-        let found: Vec<ViewCursor> = stats.search_idx.iter().copied().collect();
+        let found = stats.matches;
         assert_eq!(
             found,
             [

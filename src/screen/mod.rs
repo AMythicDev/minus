@@ -94,13 +94,11 @@ impl fmt::Display for SearchFormattedRow<'_, '_> {
 //  SCREEN TYPE AND ITS REKATED FUNCTIONS
 // ||||||||||||||||||||||||||||||||||||||||||||||
 
-/// Stores all the data for the terminal
+/// What the scan has learned about the text being paged
 ///
 /// This can be used by applications to get a basic analysis of the data that minus has captured
-/// while formattng it for terminal display.
-///
-/// Most of the functions of this type are cheap as minus does a lot of caching of the analysis
-/// behind the scenes
+/// while it scans the text in the background. Nothing in it is needed to draw the screen, and
+/// the numbers grow while the scan is running.
 #[derive(Clone, Debug)]
 pub struct Screen {
     /// Number of lines the source had when it was last scanned
@@ -222,6 +220,7 @@ fn wrap_line(line: &str, cols: usize) -> Vec<Cow<'_, str>> {
 ///
 /// Inverse of the wrapping done by [`format_line`]: it accounts for whitespace dropped at breaks
 /// and ignores escape sequences.
+#[cfg(any(feature = "clipboard", test))]
 pub(crate) fn wrapped_row_start_chars(line: &str, cols: usize, row: usize) -> usize {
     let rows = wrap_line(line, cols);
     match rows.get(row) {
@@ -240,6 +239,7 @@ pub(crate) fn wrapped_row_start_chars(line: &str, cols: usize, row: usize) -> us
 }
 
 /// Iterate over the characters of `line` that are shown on screen, skipping `\x1b[...` escapes.
+#[cfg(any(feature = "clipboard", test))]
 pub(crate) fn visible_chars(line: &str) -> impl Iterator<Item = char> + '_ {
     let mut chars = line.chars().peekable();
     std::iter::from_fn(move || {

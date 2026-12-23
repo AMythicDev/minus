@@ -65,7 +65,6 @@ use crossterm::{
 };
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::{
     convert::{TryFrom, TryInto},
     fmt,
@@ -148,7 +147,7 @@ pub struct IncrementalSearchOpts<'a> {
     pub initial_view: ViewCursor,
     /// Reference to [`PagerState::screen`]
     pub screen: &'a Screen,
-    /// Reference to [`PagerState::data_source`]
+    /// The data source of the pager
     pub source: &'a dyn DataSource,
     /// Value of [`PagerState::left_mark`] before starting of search prompt
     pub initial_left_mark: usize,
@@ -270,7 +269,7 @@ fn first_match(
 ) -> Option<ViewCursor> {
     let count = layout.line_count;
     let start = from.line.min(count.saturating_sub(1));
-    let ranges = [start..count, 0..start];
+    let ranges = [start..count, 0..start + 1];
     for (part, range) in ranges.into_iter().enumerate() {
         let first = range.start;
         for (idx, line) in range.clone().zip(iso.source.lines(range)) {
@@ -278,11 +277,11 @@ fn first_match(
             if !line_matches_query(&line, query) {
                 continue;
             }
-            let mut matches = BTreeSet::new();
+            let mut matches = Vec::new();
             layout.find_matches(&line, idx, &mut matches);
             // Rows of the view's own line that are above it come last, in the wrap-around
             let found = if part == 0 && idx == first {
-                matches.range(from..).next()
+                matches.iter().find(|&&at| at >= from)
             } else {
                 matches.first()
             };
@@ -336,11 +335,6 @@ where
     let Some(iso) = so.incremental_search_options.as_ref() else {
         return Ok(());
     };
-    let screen = iso.screen;
-    let line_numbers = iso.line_numbers;
-    let initial_view = iso.initial_view;
-    let initial_left_mark = iso.initial_left_mark;
-
     // Check if we can continue forward with incremental search
     let should_proceed = so.compiled_regex.is_some() && incremental_search_condition(so);
 
@@ -348,60 +342,59 @@ where
     // This is an important bit when running incremental search.It reset the terminal screen to
     // display the lines from the same location and in the same way as before the search even
     // started. Basically print it exactly how it looked before pressing `/` or `?`,
-    let reset_screen = |out: &mut O, so: &SearchOpts<'_>| -> crate::Result {
-        // The header followed by the page that was on screen
-        let rows: Vec<String> = iso
-            .rows(ViewCursor::TOP, iso.frozen_rows)
-            .into_iter()
-            .chain(iso.rows(initial_view, iso.content_rows))
-            .collect();
-        display::write_text_checked(
-            out,
-            &rows,
-            iso.frozen_rows,
-            so.rows.into(),
-            so.cols.into(),
-            screen.line_wrapping,
-            initial_left_mark,
-            line_numbers,
-            screen.line_count(),
-        )?;
-        Ok(())
+    let reset_screen = |out: &mut O| -> crate::Result {
+        draw_preview(out, iso, so, iso.rows(iso.initial_view, iso.content_rows))
     };
 
     // If the query prior to the current one had a successful incremental search run and now the
     // current query isn't a valid regex or the incremental search condition has returned false
     // then
     if !should_proceed {
-        reset_screen(out, so)?;
-        return Ok(());
+        return reset_screen(out);
     }
 
     let query = so.compiled_regex.as_ref().unwrap();
 
-    let Some(visible_lines) = incremental_preview(iso, query) else {
-        reset_screen(out, so)?;
-        return Ok(());
-    };
+    match incremental_preview(iso, query) {
+        Some(visible_lines) => draw_preview(out, iso, so, visible_lines),
+        None => reset_screen(out),
+    }
+}
 
-    // Draw the sticky header followed by the incrementally searched lines
-    let rows: Vec<String> = iso
+/// Draw the sticky header followed by `page` as the whole screen
+fn draw_preview(
+    out: &mut impl Write,
+    iso: &IncrementalSearchOpts<'_>,
+    so: &SearchOpts<'_>,
+    page: Vec<String>,
+) -> crate::Result {
+    let writable = usize::from(so.rows).saturating_sub(1);
+    let rows: Vec<Cow<str>> = iso
         .rows(ViewCursor::TOP, iso.frozen_rows)
         .into_iter()
-        .chain(visible_lines)
+        .chain(page)
+        .take(writable)
+        .map(|row| {
+            if iso.screen.line_wrapping {
+                Cow::Owned(row)
+            } else {
+                Cow::Owned(
+                    display::crop_for_horizontal_scroll(
+                        &row,
+                        usize::from(so.cols),
+                        iso.initial_left_mark,
+                        iso.line_numbers.is_on(),
+                        iso.layout.line_count,
+                    )
+                    .into_owned(),
+                )
+            }
+        })
         .collect();
-    display::write_text_checked(
-        out,
-        &rows,
-        iso.frozen_rows,
-        so.rows.into(),
-        so.cols.into(),
-        iso.screen.line_wrapping,
-        iso.initial_left_mark,
-        iso.line_numbers,
-        iso.screen.line_count(),
-    )?;
 
+    term::move_cursor(out, 0, 0, false)?;
+    term::clear_entire_screen(out, false)?;
+    display::write_raw_lines(out, &rows, Some("\r"))?;
     Ok(())
 }
 

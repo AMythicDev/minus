@@ -414,6 +414,28 @@ mod draw_scroll_tests {
     }
 }
 
+mod horizontal_crop_tests {
+    use super::super::crop_for_horizontal_scroll;
+
+    #[test]
+    fn crops_to_the_columns_after_the_left_mark() {
+        assert_eq!(
+            crop_for_horizontal_scroll("0123456789", 5, 2, false, 10),
+            "23456"
+        );
+        assert_eq!(crop_for_horizontal_scroll("0123", 10, 0, false, 10), "0123");
+        // The "▲" takes three bytes: the crop never cuts one in half, at either end
+        assert_eq!(crop_for_horizontal_scroll("▲▲▲", 3, 1, false, 3), "");
+        assert_eq!(crop_for_horizontal_scroll("▲▲▲", 6, 1, false, 3), "▲");
+    }
+
+    #[test]
+    fn a_row_scrolled_out_of_sight_is_empty() {
+        assert_eq!(crop_for_horizontal_scroll("abc", 5, 3, false, 1), "");
+        assert_eq!(crop_for_horizontal_scroll("abc", 5, 30, false, 1), "");
+    }
+}
+
 mod horizontal_scroll_bounds_tests {
     use super::super::get_horizontal_scroll_bounds;
 

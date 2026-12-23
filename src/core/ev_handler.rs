@@ -72,13 +72,7 @@ pub fn handle_event(
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         Command::UserInput(InputEvent::UpdateLeftMark(lm)) if !p.screen.line_wrapping => {
-            let padding = if p.line_numbers.is_on() {
-                crate::LineNumbers::gutter_width(crate::minus_core::utils::digits(
-                    p.screen.line_count(),
-                ))
-            } else {
-                0
-            };
+            let padding = p.line_number_padding();
             let max_scrollable = p.screen.get_max_line_length().saturating_add(padding);
             if lm.saturating_add(p.cols) > max_scrollable && lm > p.left_mark {
                 return;
@@ -808,7 +802,7 @@ mod tests {
         );
         ps.finish_scan_with(&mut command_queue);
 
-        assert!(ps.search_state.search_idx.is_empty());
+        assert_eq!(ps.search_state.search_idx, []);
         assert_eq!(ps.mark(), 1);
         assert!(command_queue.contains(&Command::SendMessage("Pattern not found".to_string())));
     }

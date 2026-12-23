@@ -136,7 +136,7 @@ impl Shared {
     }
 }
 
-/// A [`DataSource`] backed by a file on disk, see the [module docs](self)
+/// A [`DataSource`] backed by a file on disk, see the module docs
 ///
 /// # Example
 /// ```no_run

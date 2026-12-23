@@ -291,12 +291,15 @@ fn start_reactor(
                 if p.scan_job.is_some() {
                     p.step_scan(Some(SCAN_SLICE), &mut command_queue);
                 } else if p.source_changed(p.data_source.as_ref()) {
-                    // The source differs from what minus has formatted: rescan what changed
+                    // The source differs from what minus has scanned: scan what changed
+                    let old_count = p.screen.line_count;
                     p.refresh_from_source();
                     if p.follow_output && p.go_to_end() {
                         p.run_hooks(Hook::EofReached);
                     }
-                    command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+                    if p.follow_output || p.growth_is_on_screen(old_count) {
+                        command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+                    }
                 }
             }
             if p.scan_job.is_some() {

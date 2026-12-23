@@ -15,8 +15,15 @@ This file documents all changes made to the project and is updated before each r
   should use `InputEvent::Scroll(isize)`, `GoToLine(usize)` and `GoToEnd`.
 * `Selection` holds a `ViewCursor` instead of `absolute_row`.
 * `IncrementalSearchOpts::initial_upper_mark` and `lines_to_row_map` are replaced by `initial_view`.
-* The search match counter shows `n/?` until the background pass has seen the whole text. While it runs, `n` / `p` only see the matches found so far.
+* At most 1,000,000 search matches are kept (about 16 MB), so a pattern that matches every line of a huge file can't use memory in proportion to it.
+  Past that the counter shows `?/1000000+`, and `n` / `p` don't wrap around.
+* The search match counter shows `?/?` until the background pass has seen the whole text. While it runs, `n` / `p` only see the matches found so far.
 * `1G` now goes to line 1 (it went to the bottom).
+
+### Fixed
+* Horizontal scrolling no longer panics when the visible part of a line ends inside a multibyte character.
+* A search no longer reports "Pattern not found" when the only match is on an earlier row of the line the view is in.
+* A search that is still looking for its first match no longer moves the view after the user has scrolled.
 
 ### Removed
 * `Screen::formatted_lines_count`, `WindowCache` and `LinesRowMap`: there is no total row count any more.

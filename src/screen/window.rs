@@ -15,8 +15,6 @@ use std::ops::Range;
 
 #[cfg(feature = "search")]
 use regex::Regex;
-#[cfg(feature = "search")]
-use std::collections::BTreeSet;
 
 #[cfg(feature = "search")]
 use super::format_search_rows;
@@ -93,9 +91,9 @@ impl RowLayout<'_> {
         minus_core::utils::digits(self.line_count)
     }
 
-    /// Record the rows of line `idx` that match the search term in `matches`
+    /// Append the rows of line `idx` that match the search term to `matches`, in order
     #[cfg(feature = "search")]
-    pub(crate) fn find_matches(&self, line: &str, idx: usize, matches: &mut BTreeSet<ViewCursor>) {
+    pub(crate) fn find_matches(&self, line: &str, idx: usize, matches: &mut Vec<ViewCursor>) {
         let Some(term) = self.search_term else {
             return;
         };
@@ -115,7 +113,7 @@ impl RowLayout<'_> {
         );
         for (row, (_, is_match)) in format_search_rows(rows, Some(term)).enumerate() {
             if is_match {
-                matches.insert(ViewCursor { line: idx, row });
+                matches.push(ViewCursor { line: idx, row });
             }
         }
     }
@@ -202,15 +200,15 @@ fn line_assertions(pattern: &str) -> bool {
 pub struct ScanStats {
     /// Length in bytes of the longest line
     pub max_line_length: usize,
-    /// Rows matching the search term
+    /// Rows matching the search term, in the order the lines were scanned
     #[cfg(feature = "search")]
-    pub search_idx: BTreeSet<ViewCursor>,
+    pub matches: Vec<ViewCursor>,
 }
 
 /// Scan lines `from_line..to_line` of `source` into `stats`
 ///
-/// Lines can be scanned in any order and in several calls. Scanning a line again only adds what
-/// it still has, so a caller that rescans a line must first forget its matches.
+/// Lines can be scanned in several calls and in any order. Matches are appended as they are
+/// found, so the caller keeps them sorted.
 pub fn scan_range(
     source: &dyn DataSource,
     layout: &RowLayout<'_>,
@@ -223,7 +221,7 @@ pub fn scan_range(
     for (idx, line) in (from_line..to_line).zip(lines) {
         stats.max_line_length = stats.max_line_length.max(line.len());
         #[cfg(feature = "search")]
-        layout.find_matches(&line, idx, &mut stats.search_idx);
+        layout.find_matches(&line, idx, &mut stats.matches);
         #[cfg(not(feature = "search"))]
         let _ = idx;
     }

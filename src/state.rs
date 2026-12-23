@@ -1,6 +1,5 @@
 //! Contains types that hold run-time information of the pager.
 
-#![allow(dead_code)]
 #[cfg(feature = "search")]
 use crate::search::{SearchMode, SearchOpts};
 
@@ -14,14 +13,13 @@ use crate::{
         self, CommandQueue,
         utils::display::{self},
     },
-    screen::{self, RowLayout, ScanStats, Screen, rows_from, scan_range},
+    screen::{RowLayout, ScanStats, Screen, rows_from, scan_range},
     source::{DataSource, InMemorySource},
     viewport::Viewport,
 };
 use crossterm::terminal;
 use parking_lot::Mutex;
 #[cfg(feature = "search")]
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::{
     borrow::Cow,
@@ -48,11 +46,17 @@ pub struct SearchState {
     pub search_mode: SearchMode,
     /// Stores the most recent search term
     pub(crate) search_term: Option<regex::Regex>,
-    /// The rows where the search term matches, as far as the scan has got. Each is the
+    /// The rows where the search term matches, as far as the scan has got, sorted. Each is the
     /// position the view has to be at to show that row at the top.
-    pub(crate) search_idx: BTreeSet<ViewCursor>,
+    pub(crate) search_idx: Vec<ViewCursor>,
+    /// How many matches are kept, [`MAX_MATCHES`] unless a test wants fewer
+    pub(crate) max_matches: usize,
+    /// Whether the scan stopped keeping matches at `max_matches`
+    pub(crate) matches_capped: bool,
     /// The match the view last jumped to
     pub(crate) current_match: Option<ViewCursor>,
+    /// Its number among the matches, once the scan has found them all
+    pub(crate) current_index: Option<usize>,
     /// Function to run before running an incremental search.
     ///
     /// If the function returns a `false`, the incremental search is cancelled.
@@ -69,15 +73,18 @@ impl Default for SearchState {
                     .incremental_search_options
                     .as_ref()
                     .unwrap()
-                    .screen
+                    .source
                     .line_count()
                     <= 5000
         });
         Self {
             search_mode: SearchMode::Unknown,
             search_term: None,
-            search_idx: BTreeSet::new(),
+            search_idx: Vec::new(),
+            max_matches: MAX_MATCHES,
+            matches_capped: false,
             current_match: None,
+            current_index: None,
             incremental_search_condition,
         }
     }
@@ -93,9 +100,14 @@ pub struct Selection {
 /// Lines scanned between two checks of the clock
 const SCAN_CHUNK: usize = 512;
 /// How long one slice of a scan may take, so keys are handled in between
+#[cfg(any(feature = "dynamic_output", test))]
 pub(crate) const SCAN_SLICE: Duration = Duration::from_millis(10);
 /// Least time between two redraws of the prompt while a scan runs
 const SCAN_REDRAW: Duration = Duration::from_millis(100);
+/// Most search matches that are kept, so a pattern that matches everything in a huge text
+/// can't use memory in proportion to it: 16 MB at 16 bytes a match
+#[cfg(feature = "search")]
+pub(crate) const MAX_MATCHES: usize = 1_000_000;
 
 /// A pass over the source that runs in slices
 ///
@@ -111,29 +123,32 @@ pub(crate) struct ScanJob {
     then: Option<Range<usize>>,
     /// The number of lines the job is laid out for, which sets the width of the line numbers
     line_count: usize,
-    /// Whether it re-reads the whole text, as opposed to what the source grew by
-    full: bool,
     /// Move to the first match at or after the view as soon as one is found
     #[cfg(feature = "search")]
     jump: bool,
     /// Whether it is scanning the part before the view
     #[cfg(feature = "search")]
     wrapped: bool,
+    /// The matches of the part before the view, which sort before all the others and are
+    /// put in front of them when the scan is done
+    #[cfg(feature = "search")]
+    wrapped_idx: Vec<ViewCursor>,
     last_redraw: Instant,
 }
 
 impl ScanJob {
-    fn new(range: Range<usize>, then: Option<Range<usize>>, line_count: usize, full: bool) -> Self {
+    fn new(range: Range<usize>, then: Option<Range<usize>>, line_count: usize) -> Self {
         Self {
             next_line: range.start,
             end_line: range.end,
             then,
             line_count,
-            full,
             #[cfg(feature = "search")]
             jump: false,
             #[cfg(feature = "search")]
             wrapped: false,
+            #[cfg(feature = "search")]
+            wrapped_idx: Vec::new(),
             last_redraw: Instant::now(),
         }
     }
@@ -157,15 +172,7 @@ impl ScanJob {
     }
 }
 
-/// Holds all information and configuration about the pager during
-/// its run time.
-///
-/// This type is exposed so that end-applications can implement the
-/// [`InputClassifier`](input::InputClassifier) trait which requires the `PagerState` to be passed
-/// as a parameter
-///
-/// Various fields are made public so that their values can be accessed while implementing the
-/// trait.
+/// What the pager saves while the help screen is shown, to put back when it is closed
 pub(crate) struct HelpState {
     pub(crate) screen: Screen,
     pub(crate) view: ViewCursor,
@@ -177,6 +184,15 @@ pub(crate) struct HelpState {
     /// The data source the pager had before help was shown; restored on exit
     pub(crate) data_source: Box<dyn DataSource>,
 }
+/// Holds all information and configuration about the pager during
+/// its run time.
+///
+/// This type is exposed so that end-applications can implement the
+/// [`InputClassifier`](input::InputClassifier) trait which requires the `PagerState` to be passed
+/// as a parameter
+///
+/// Various fields are made public so that their values can be accessed while implementing the
+/// trait.
 #[allow(clippy::module_name_repetitions, clippy::struct_excessive_bools)]
 pub struct PagerState {
     /// Configuration for line numbers. See [`LineNumbers`]
@@ -425,19 +441,18 @@ impl PagerState {
         #[cfg(feature = "search")]
         {
             self.search_state.search_idx.clear();
+            self.search_state.matches_capped = false;
             self.search_state.current_match = None;
+            self.search_state.current_index = None;
         }
         let count = self.screen.line_count;
         self.scan_job = None;
         if self.needs_scan() && count > 0 {
             // Start at the view's line, so what is after it is found first
             let start = self.view.line.min(count - 1);
-            self.scan_job = Some(ScanJob::new(
-                start..count,
-                (start > 0).then_some(0..start),
-                count,
-                true,
-            ));
+            // The lines before the view come last, and the view's own line is read once more
+            // as a match can be on a row of it above the view
+            self.scan_job = Some(ScanJob::new(start..count, Some(0..start + 1), count));
         }
         self.format_prompt();
     }
@@ -458,13 +473,18 @@ impl PagerState {
     /// unterminated and grown). A source that shrank, or one whose line number gutter got
     /// wider while a search is on (the rows wrap differently), needs a full rescan instead.
     /// Like [`begin_rescan`](Self::begin_rescan) this only starts the job.
+    #[cfg(any(feature = "dynamic_output", test))]
     pub(crate) fn refresh_from_source(&mut self) {
         let old_count = self.screen.line_count;
         let new_count = self.data_source.line_count();
+        // The rows are only looked at while searching, and their width depends on the gutter
+        #[cfg(feature = "search")]
         let gutter_changed = self.line_numbers.is_on()
+            && self.search_state.search_term.is_some()
             && minus_core::utils::digits(new_count) != minus_core::utils::digits(old_count);
-        let searching = self.has_search_term();
-        if new_count < old_count || (gutter_changed && searching) {
+        #[cfg(not(feature = "search"))]
+        let gutter_changed = false;
+        if new_count < old_count || gutter_changed {
             self.begin_rescan();
             return;
         }
@@ -481,25 +501,24 @@ impl PagerState {
         }
         #[cfg(feature = "search")]
         {
-            drop(self.search_state.search_idx.split_off(&ViewCursor {
-                line: resume,
-                row: 0,
-            }));
+            let idx = &mut self.search_state.search_idx;
+            idx.truncate(idx.partition_point(|at| at.line < resume));
         }
-        self.scan_job = Some(ScanJob::new(resume..new_count, None, new_count, false));
+        self.scan_job = Some(ScanJob::new(resume..new_count, None, new_count));
         self.format_prompt();
     }
 
-    #[cfg_attr(not(feature = "search"), allow(clippy::unused_self))]
-    const fn has_search_term(&self) -> bool {
-        #[cfg(feature = "search")]
-        {
-            self.search_state.search_term.is_some()
-        }
-        #[cfg(not(feature = "search"))]
-        {
-            false
-        }
+    /// Whether the source growing from `old_count` lines can change what is on screen
+    ///
+    /// It can if the page reaches the old last line (which may have grown or been completed),
+    /// or if the width of the line numbers changed. A page holds at most one line per row, so
+    /// one that ends before the old last line can't.
+    #[cfg(any(feature = "dynamic_output", test))]
+    pub(crate) fn growth_is_on_screen(&self, old_count: usize) -> bool {
+        let digits = minus_core::utils::digits;
+        let gutter =
+            self.line_numbers.is_on() && digits(self.data_source.line_count()) != digits(old_count);
+        gutter || self.view.line + self.content_rows() >= old_count
     }
 
     /// Scan for up to `budget` (everything when `None`) and queue the redraws that are due
@@ -514,7 +533,7 @@ impl PagerState {
             return true;
         };
         let started = Instant::now();
-        #[allow(unused_mut)]
+        #[cfg(feature = "search")]
         let mut moved = false;
 
         loop {
@@ -523,22 +542,33 @@ impl PagerState {
                 break;
             }
             let to = (job.next_line + SCAN_CHUNK).min(job.end_line);
-            self.scan_chunk(&job, to);
+            self.scan_chunk(&mut job, to);
             job.next_line = to;
             #[cfg(feature = "search")]
             {
                 moved |= self.jump_to_match(&mut job);
+                // Past the cap nothing is learnt but the longest line, which only a text that
+                // is not wrapped needs
+                if self.search_state.matches_capped && self.screen.line_wrapping {
+                    job.next_line = job.end_line;
+                    job.then = None;
+                }
             }
             if budget.is_some_and(|b| started.elapsed() >= b) {
                 break;
             }
         }
 
+        #[cfg(feature = "search")]
         if moved {
             command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
         }
         if job.is_done() {
-            self.finish_job(&job, command_queue);
+            self.finish_job(
+                command_queue,
+                #[cfg(feature = "search")]
+                &mut job,
+            );
             return true;
         }
         if job.last_redraw.elapsed() >= SCAN_REDRAW {
@@ -551,7 +581,8 @@ impl PagerState {
     }
 
     /// Scan lines `job.next_line..to` into the screen's statistics
-    fn scan_chunk(&mut self, job: &ScanJob, to: usize) {
+    #[cfg_attr(not(feature = "search"), allow(clippy::needless_pass_by_ref_mut))]
+    fn scan_chunk(&mut self, job: &mut ScanJob, to: usize) {
         let layout = RowLayout::new(
             self.line_numbers,
             self.cols,
@@ -563,7 +594,7 @@ impl PagerState {
         let mut stats = ScanStats {
             max_line_length: self.screen.max_line_length,
             #[cfg(feature = "search")]
-            search_idx: std::mem::take(&mut self.search_state.search_idx),
+            matches: Vec::new(),
         };
         scan_range(
             self.data_source.as_ref(),
@@ -574,8 +605,22 @@ impl PagerState {
         );
         self.screen.max_line_length = stats.max_line_length;
         #[cfg(feature = "search")]
-        {
-            self.search_state.search_idx = stats.search_idx;
+        self.keep_matches(job, stats.matches);
+    }
+
+    /// Add the matches of a chunk to the ones that are kept, up to `max_matches`
+    #[cfg(feature = "search")]
+    fn keep_matches(&mut self, job: &mut ScanJob, mut found: Vec<ViewCursor>) {
+        let kept = self.search_state.search_idx.len() + job.wrapped_idx.len();
+        let room = self.search_state.max_matches.saturating_sub(kept);
+        if found.len() > room {
+            found.truncate(room);
+            self.search_state.matches_capped = true;
+        }
+        if job.wrapped {
+            job.wrapped_idx.append(&mut found);
+        } else {
+            self.search_state.search_idx.append(&mut found);
         }
     }
 
@@ -591,26 +636,43 @@ impl PagerState {
         // Past the end the search wraps to the first match, which the scan has seen by the time
         // it is back at the start
         let found = idx
-            .range(self.view..)
-            .next()
-            .or_else(|| idx.first().filter(|_| job.wrapped))
+            .get(idx.partition_point(|at| *at < self.view))
+            .or_else(|| job.wrapped_idx.first())
             .copied();
         let Some(found) = found else {
             return false;
         };
         job.jump = false;
         self.search_state.current_match = Some(found);
+        self.search_state.current_index = None;
         self.view = found;
         true
     }
 
     /// Wrap up a job whose lines are all scanned
-    fn finish_job(&mut self, job: &ScanJob, command_queue: &mut CommandQueue) {
+    fn finish_job(
+        &mut self,
+        command_queue: &mut CommandQueue,
+        #[cfg(feature = "search")] job: &mut ScanJob,
+    ) {
         #[cfg(feature = "search")]
-        if job.jump {
-            command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
+        {
+            // The part before the view sorts first. The view's own line was scanned in both
+            // parts, so its rows are there twice.
+            let idx = &mut self.search_state.search_idx;
+            idx.splice(0..0, job.wrapped_idx.drain(..));
+            idx.dedup();
+
+            if job.jump {
+                command_queue.push_back(Command::SendMessage("Pattern not found".to_string()));
+            }
+            // Now that every match is known, so is the number of the current one. Past the cap
+            // the matches before the view were not kept, so it is not known.
+            let at = self.search_state.current_match.unwrap_or(self.view);
+            self.search_state.current_index = (!idx.is_empty()
+                && !self.search_state.matches_capped)
+                .then(|| idx.partition_point(|m| *m < at));
         }
-        let _ = job;
         self.format_prompt();
         command_queue.push_back(Command::Io(IoCommand::RedrawPrompt));
     }
@@ -621,6 +683,7 @@ impl PagerState {
     /// a line-count change means new lines, and an open tail is the only thing that can change
     /// without a line-count change (appends merge into it), so its raw content is compared
     /// against the [`Screen::tail_line`] snapshot.
+    #[cfg(any(feature = "dynamic_output", test))]
     pub(crate) fn source_changed(&self, src: &dyn DataSource) -> bool {
         if src.is_complete() {
             return false;
@@ -655,15 +718,18 @@ impl PagerState {
         let mut search_str = String::new();
         #[cfg(feature = "search")]
         if !self.search_state.search_idx.is_empty() {
-            let idx = &self.search_state.search_idx;
-            let at = self.search_state.current_match.unwrap_or(self.view);
-            // The total is only known once the scan has seen the whole text
-            let total = if self.scan_job.is_some() {
-                "?".to_string()
-            } else {
-                idx.len().to_string()
+            // Neither the number nor the total is known until the scan has seen the whole text
+            let scanning = self.scan_job.is_some();
+            let at = match self.search_state.current_index {
+                Some(at) if !scanning => (at + 1).to_string(),
+                _ => "?".to_string(),
             };
-            write!(search_str, " {}/{total} ", idx.range(..at).count() + 1).unwrap();
+            let total = match (scanning, self.search_state.matches_capped) {
+                (true, _) => "?".to_string(),
+                (false, true) => format!("{}+", self.search_state.max_matches),
+                (false, false) => self.search_state.search_idx.len().to_string(),
+            };
+            write!(search_str, " {at}/{total} ").unwrap();
         }
 
         // And get the string that will contain the prefix_num
@@ -783,7 +849,8 @@ impl PagerState {
             self.frozen_lines = saved.frozen_lines;
             self.data_source = saved.data_source;
             self.message = None;
-            self.reformat_display();
+            // The document may be huge: scan it in slices like any other rescan
+            self.begin_rescan();
         }
     }
 
@@ -888,15 +955,30 @@ impl PagerState {
 
     /// Put the view at `view`, as near as the text allows. Returns whether that is the end.
     pub(crate) fn set_view(&mut self, view: ViewCursor) -> bool {
+        self.stop_search_jump();
         self.view = view;
         self.settle_view();
         self.is_at_eof()
+    }
+
+    /// Leave the view where the user put it: a search that is still looking for its first
+    /// match must not move it later
+    #[cfg_attr(
+        not(feature = "search"),
+        allow(clippy::unused_self, clippy::needless_pass_by_ref_mut)
+    )]
+    const fn stop_search_jump(&mut self) {
+        #[cfg(feature = "search")]
+        if let Some(job) = &mut self.scan_job {
+            job.jump = false;
+        }
     }
 
     /// Scroll the view by `by` rows, up when negative
     ///
     /// Returns the rows it actually moved (with the same sign) and whether it is at the end.
     pub(crate) fn scroll_view(&mut self, by: isize) -> (isize, bool) {
+        self.stop_search_jump();
         let from = self.settle_view();
         let layout = self.layout();
         let src = self.data_source.as_ref();
@@ -927,15 +1009,16 @@ impl PagerState {
     /// Returns whether it moved, and if so whether the view is at the end now.
     #[cfg(feature = "search")]
     pub(crate) fn jump_to_nth_match(&mut self, n: usize, forward: bool) -> Option<bool> {
-        use std::ops::Bound::{Excluded, Unbounded};
-
         let idx = &self.search_state.search_idx;
         let len = idx.len();
-        let complete = self.scan_job.is_none();
+        if len == 0 {
+            return None;
+        }
+        // Past the cap the matches before the view are not kept, so there is nothing to wrap to
+        let complete = self.scan_job.is_none() && !self.search_state.matches_capped;
         let n = n.max(1);
         let target = if forward {
-            let after = idx.range((Excluded(self.view), Unbounded)).count();
-            let first_after = len - after;
+            let first_after = idx.partition_point(|at| *at <= self.view);
             let at = first_after + n - 1;
             if at < len {
                 at
@@ -945,18 +1028,20 @@ impl PagerState {
                 return None;
             }
         } else {
-            let before = idx.range(..self.view).count();
+            let before = idx.partition_point(|at| *at < self.view);
             if before >= n {
                 before - n
-            } else if complete && len > 0 {
+            } else if complete {
                 (before + len - n % len) % len
             } else {
                 return None;
             }
         };
-        let found = *idx.iter().nth(target)?;
+        let found = *idx.get(target)?;
+        let at_end = self.set_view(found);
         self.search_state.current_match = Some(found);
-        Some(self.set_view(found))
+        self.search_state.current_index = complete.then_some(target);
+        Some(at_end)
     }
 
     /// Put line `line` (0 based) at the top, or as near as the end of the text allows
@@ -1002,6 +1087,7 @@ impl PagerState {
         self.selection_anchor = None;
     }
 
+    #[cfg(any(feature = "clipboard", test))]
     pub(crate) fn extract_selection(&self) -> Option<String> {
         let (start, end) = self.normalized_selection()?;
         let (start_line, end_line) = (start.cursor.line, end.cursor.line);
@@ -1010,7 +1096,7 @@ impl PagerState {
         for line_idx in start_line..=end_line {
             // Only the selected lines are read from the source
             let line = self.data_source.line(line_idx)?;
-            let line_len = screen::visible_chars(&line).count();
+            let line_len = crate::screen::visible_chars(&line).count();
             let start_col = if line_idx == start_line {
                 self.selection_col_in_line(start, &line).min(line_len)
             } else {
@@ -1025,7 +1111,7 @@ impl PagerState {
             };
 
             selected.push(
-                screen::visible_chars(&line)
+                crate::screen::visible_chars(&line)
                     .skip(start_col)
                     .take(end_col.saturating_sub(start_col))
                     .collect(),
@@ -1082,26 +1168,16 @@ impl PagerState {
     }
 
     fn crop_row_for_horizontal_scroll<'a>(&self, row: &'a str) -> Cow<'a, str> {
-        let (first_end, second_start, second_end) = display::get_horizontal_scroll_bounds(
+        display::crop_for_horizontal_scroll(
             row,
             self.cols,
             self.left_mark,
             self.line_numbers.is_on(),
             self.data_source.line_count(),
-        );
-
-        if self.left_mark < row.len() {
-            if self.line_numbers.is_on() {
-                format!("{}{}", &row[..first_end], &row[second_start..second_end]).into()
-            } else {
-                row[second_start..second_end].into()
-            }
-        } else {
-            Cow::Borrowed("")
-        }
+        )
     }
 
-    fn line_number_padding(&self) -> usize {
+    pub(crate) fn line_number_padding(&self) -> usize {
         if self.line_numbers.is_on() {
             LineNumbers::gutter_width(minus_core::utils::digits(self.data_source.line_count()))
         } else {
@@ -1136,6 +1212,7 @@ impl PagerState {
         })
     }
 
+    #[cfg(any(feature = "clipboard", test))]
     fn selection_col_in_line(&self, selection: Selection, line: &str) -> usize {
         if !self.screen.line_wrapping {
             return selection.col;
@@ -1150,7 +1227,7 @@ impl PagerState {
             self.cols
         };
         let preceding_chars =
-            screen::wrapped_row_start_chars(line, cols_avail, selection.cursor.row);
+            crate::screen::wrapped_row_start_chars(line, cols_avail, selection.cursor.row);
 
         preceding_chars.saturating_add(selection.col)
     }
@@ -1221,11 +1298,6 @@ impl PagerState {
         .into_iter()
         .map(|(_, row)| row)
         .collect()
-    }
-
-    /// Number of display rows of the text
-    pub(crate) fn row_count(&self) -> usize {
-        self.all_rows().len()
     }
 
     /// The display row the view is at
@@ -1480,7 +1552,7 @@ mod tests {
                     sliced.search_state.search_idx,
                     whole.search_state.search_idx
                 );
-                assert!(!sliced.search_state.search_idx.is_empty());
+                assert_ne!(sliced.search_state.search_idx, []);
             }
         }
     }
@@ -1585,7 +1657,7 @@ mod tests {
         ps.begin_search_rescan();
         let mut queue = crate::minus_core::CommandQueue::new_zero();
         ps.step_scan(Some(Duration::ZERO), &mut queue);
-        assert!(!ps.search_state.search_idx.is_empty());
+        assert_ne!(ps.search_state.search_idx, []);
         assert!(
             ps.displayed_prompt.contains("/? "),
             "{}",
@@ -1636,6 +1708,192 @@ mod tests {
         assert_eq!(ps.view.line, 0);
         assert!(ps.jump_to_nth_match(1, false).is_some());
         assert_eq!(ps.view.line, 4980);
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn a_match_above_the_view_in_its_own_line_is_found() {
+        use crate::minus_core::commands::Command;
+
+        // The only match is on the first row of a line that wraps, and the view is further down
+        // in that same line. It is also the case with a line before it.
+        let term = regex::Regex::new("need(le)").unwrap();
+        for before in [0, 5] {
+            let mut ps = PagerState::new().unwrap();
+            ps.cols = 10;
+            ps.rows = 5;
+            let text = format!(
+                "{}needle {}\n{}",
+                "plain\n".repeat(before),
+                "x ".repeat(30),
+                "plain\n".repeat(20)
+            );
+            ps.data_source = Box::new(InMemorySource::from(text));
+            ps.view = ViewCursor {
+                line: before,
+                row: 3,
+            };
+            ps.search_state.search_term = Some(term.clone());
+
+            let mut queue = crate::minus_core::CommandQueue::new_zero();
+            ps.begin_search_rescan();
+            ps.finish_scan_with(&mut queue);
+
+            let found = ViewCursor {
+                line: before,
+                row: 0,
+            };
+            assert_eq!(ps.view, found, "{before} lines before");
+            assert!(!queue.contains(&Command::SendMessage("Pattern not found".to_string())));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn scrolling_stops_a_search_that_has_not_found_its_match_yet() {
+        let mut ps = searching("need(le)");
+        ps.begin_search_rescan();
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        // The match is far below: the scan has not got there yet
+        assert!(!ps.step_scan(Some(Duration::ZERO), &mut queue));
+        assert_eq!(ps.view, ViewCursor::TOP);
+
+        ps.scroll_view(3);
+        let scrolled = ps.view;
+        ps.finish_scan_with(&mut queue);
+        assert_eq!(ps.view, scrolled, "the view stays where the user put it");
+        assert_eq!(ps.search_state.search_idx.len(), 1);
+        assert!(
+            !queue.contains(&crate::minus_core::commands::Command::SendMessage(
+                "Pattern not found".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn the_match_number_is_only_shown_when_it_is_known() {
+        let mut ps = searching("line [0-9]*0 ");
+        ps.begin_search_rescan();
+        let mut queue = crate::minus_core::CommandQueue::new_zero();
+        ps.step_scan(Some(Duration::ZERO), &mut queue);
+        assert!(
+            ps.displayed_prompt.contains(" ?/? "),
+            "{}",
+            ps.displayed_prompt
+        );
+
+        ps.finish_scan_with(&mut queue);
+        let total = ps.search_state.search_idx.len();
+        assert!(
+            ps.displayed_prompt.contains(&format!(" 1/{total} ")),
+            "{}",
+            ps.displayed_prompt
+        );
+
+        assert_eq!(ps.jump_to_nth_match(2, true), Some(false));
+        ps.format_prompt();
+        assert!(
+            ps.displayed_prompt.contains(&format!(" 3/{total} ")),
+            "{}",
+            ps.displayed_prompt
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn matches_are_sorted_and_complete_when_the_scan_starts_mid_text() {
+        // Starting at line 2500 makes the scan read lines 2500.. first and 0..=2500 last
+        let mut mid = searching("line [0-9]*0 ");
+        mid.go_to_line(2500);
+        mid.begin_search_rescan();
+        mid.finish_scan();
+
+        let mut top = searching("line [0-9]*0 ");
+        top.begin_search_rescan();
+        top.finish_scan();
+
+        assert_eq!(mid.search_state.search_idx, top.search_state.search_idx);
+        let idx = &mid.search_state.search_idx;
+        assert!(
+            idx.windows(2).all(|pair| pair[0] < pair[1]),
+            "sorted, no doubles"
+        );
+        assert_ne!(idx, &[]);
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn only_the_first_matches_are_kept_past_the_cap() {
+        let mut ps = searching("line [0-9]*0 ");
+        ps.search_state.max_matches = 10;
+        ps.go_to_line(1000);
+        ps.begin_search_rescan();
+        ps.finish_scan();
+
+        let idx = &ps.search_state.search_idx;
+        assert_eq!(idx.len(), 10);
+        assert!(ps.search_state.matches_capped);
+        // The ones after the view come first, and the view went to the first of them
+        assert_eq!(idx[0].line, 1020);
+        assert_eq!(ps.view.line, 1020);
+        assert!(
+            ps.displayed_prompt.contains(" ?/10+ "),
+            "{}",
+            ps.displayed_prompt
+        );
+
+        // Nothing was kept before the view, so there is nothing to wrap to
+        ps.go_to_end();
+        assert_eq!(ps.jump_to_nth_match(1, true), None);
+        assert_eq!(
+            ps.jump_to_nth_match(1, false).map(|_| ps.view.line),
+            Some(1290)
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn next_and_previous_match_without_any_match_do_nothing() {
+        let mut ps = searching("abs(ent)");
+        ps.begin_search_rescan();
+        ps.finish_scan();
+        let view = ps.view;
+        assert_eq!(ps.jump_to_nth_match(1, true), None);
+        assert_eq!(ps.jump_to_nth_match(1, false), None);
+        assert_eq!(ps.view, view);
+    }
+
+    #[test]
+    fn leaving_help_does_not_scan_the_document_at_once() {
+        let mut ps = state_for(numbered_source(1000));
+        ps.screen.line_wrapping = false;
+        ps.show_help();
+        ps.exit_help();
+        assert!(ps.scan_job.is_some(), "left to the event loop, in slices");
+        ps.finish_scan();
+        assert_eq!(ps.screen.max_line_length, "line 999".len());
+    }
+
+    #[test]
+    fn growth_only_matters_when_the_page_reaches_the_old_end() {
+        let mut ps = state_for(numbered_source(100));
+        // 9 content rows: a page at line 40 ends at line 48, far from the old end at 99
+        ps.go_to_line(40);
+        assert!(!ps.growth_is_on_screen(100));
+        // A page that ends at the old last line sees the new lines (or the grown last line)
+        ps.go_to_line(95);
+        assert!(ps.growth_is_on_screen(100));
+        // A page of a text shorter than the screen always does
+        let short = state_for(numbered_source(3));
+        assert!(short.growth_is_on_screen(3));
+
+        // The width of the line numbers changes every row
+        let mut ps = state_for(numbered_source(999));
+        ps.line_numbers = LineNumbers::AlwaysOn;
+        assert!(!ps.growth_is_on_screen(999));
+        ps.data_source = Box::new(numbered_source(1000));
+        assert!(ps.growth_is_on_screen(999));
     }
 
     #[test]
