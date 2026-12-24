@@ -218,6 +218,40 @@ impl Pager {
         Ok(self.tx.send(Command::SetRunNoOverflow(val))?)
     }
 
+    /// Get the text that shows a PNG image, to put in your data source
+    ///
+    /// The text is `rows` lines of `cols` cells, so it scrolls and wraps like any other text.
+    /// It needs a terminal that supports the [kitty graphics protocol] with Unicode
+    /// placeholders (kitty 0.28+, ghostty). Anywhere else, `alt` is returned instead. Pick a
+    /// size that fits the terminal: a row wider than it wraps and breaks the image.
+    ///
+    /// Whether the terminal supports images is asked of the terminal the first time this is
+    /// called before the pager has started (it can take up to 200 ms to time out), so call it
+    /// before [`dynamic_paging`](crate::dynamic_paging) or [`page_all`](crate::page_all).
+    ///
+    /// # Errors
+    /// Fails with [`MinusError::Image`] if `png` is not a PNG or `cols` or `rows` is not in
+    /// `1..=297`, and with [`MinusError::Communication`] if the pager could not be reached.
+    ///
+    /// [kitty graphics protocol]: https://sw.kovidgoyal.net/kitty/graphics-protocol/
+    #[cfg(feature = "kitty_graphics")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "kitty_graphics")))]
+    pub fn push_image(
+        &self,
+        png: &[u8],
+        cols: u16,
+        rows: u16,
+        alt: &str,
+    ) -> Result<String, MinusError> {
+        let image = crate::kitty::Image::new(png, cols, rows)?;
+        if !crate::kitty::supported() {
+            return Ok(format!("{alt}\n"));
+        }
+        let text = crate::kitty::placeholder(image.id, cols, rows);
+        self.tx.send(Command::RegisterImage(image))?;
+        Ok(text)
+    }
+
     /// Whether to allow scrolling horizontally
     ///
     /// Setting this to `true` implicitly disables line wrapping

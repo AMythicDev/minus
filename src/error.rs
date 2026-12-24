@@ -99,6 +99,10 @@ pub enum MinusError {
     #[error("Failed to convert between some primitives")]
     Conversion,
 
+    #[error("Invalid image: {0}")]
+    #[cfg(feature = "kitty_graphics")]
+    Image(&'static str),
+
     #[error(transparent)]
     #[cfg(feature = "search")]
     #[cfg_attr(docsrs, doc(cfg(feature = "search")))]

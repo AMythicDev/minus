@@ -122,6 +122,10 @@ pub fn init_core(pager: &Pager, rm: RunMode) -> std::result::Result<(), MinusErr
         .map(|(_, row)| row)
         .collect();
         if rows.len() <= ps.rows && !ps.run_no_overflow {
+            #[cfg(feature = "kitty_graphics")]
+            for image in &ps.images {
+                std::io::Write::write_all(&mut *out, image.transmit.as_bytes())?;
+            }
             write_raw_lines(&mut *out, &rows, Some("\r"))?;
             drop(out);
             *RUNMODE.lock() = RunMode::Uninitialized;
@@ -249,6 +253,7 @@ fn start_reactor(
         #[cfg(feature = "dynamic_output")]
         RunMode::Dynamic => loop {
             if is_exited.load(Ordering::SeqCst) {
+                delete_images(&mut *output_sink.lock(), &ps.lock());
                 term::cleanup(&mut *output_sink.lock(), true)?;
                 ps.lock().run_hooks(Hook::PostPagerExit);
                 let mut rm = RUNMODE.lock();
@@ -312,6 +317,7 @@ fn start_reactor(
                     // Cleanup the screen
                     //
                     // This is not needed in dynamic paging because this is already handled by handle_event
+                    delete_images(&mut *output_sink.lock(), &ps.lock());
                     term::cleanup(&mut *output_sink.lock(), true)?;
                     ps.lock().run_hooks(Hook::PostPagerExit);
 
@@ -354,6 +360,20 @@ This is most likely a bug. Please open an issue to the developers"
     }
     Ok(())
 }
+
+/// Free the images the terminal holds for this pager
+///
+/// shortcut: not done when the pager panics, the terminal drops them with the alternate screen
+#[cfg(feature = "kitty_graphics")]
+fn delete_images(out: &mut dyn OutputSink, ps: &PagerState) {
+    for image in &ps.images {
+        // The terminal is going away anyway if this fails
+        drop(out.write_all(crate::kitty::delete_seq(image.id).as_bytes()));
+    }
+}
+
+#[cfg(not(feature = "kitty_graphics"))]
+const fn delete_images(_: &mut dyn OutputSink, _: &PagerState) {}
 
 fn event_reader(
     evtx: &Sender<Command>,

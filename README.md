@@ -92,6 +92,9 @@ cargo run --example <example name> --features=<required-features>
 # for example to try the `dyn_tokio` example
 cargo run --example dyn_tokio --features=dynamic_output,search
 
+# show a PNG in the text, on kitty or ghostty
+cargo run --example image --features=static_output,kitty_graphics -- demo.png
+
 # or page a file, or ten million generated lines, without loading anything
 cargo run --example file-source --features=dynamic_output -- /var/log/syslog
 cargo run --example custom-source --features=dynamic_output,search

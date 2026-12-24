@@ -28,12 +28,17 @@ crossbeam-channel = "^0.5"
 parking_lot = "0.13.0"
 arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
 rustyline = { version = "19.0.0", default-features = false, features = ["custom-bindings"], optional = true }
+base64 = { version = "0.23", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [features]
 search = [ "dep:regex", "dep:rustyline" ]
 static_output = []
 dynamic_output = []
 clipboard = ["dep:arboard"]
+kitty_graphics = ["dep:base64", "dep:libc"]
 
 [dev-dependencies]
 tokio = { version = "^1.0", features = ["rt", "macros", "rt-multi-thread", "time"] }
@@ -77,3 +82,8 @@ required-features = ["static_output"]
 name = "msg-tokio"
 path = "examples/msg-tokio.rs"
 required-features = ["dynamic_output"]
+
+[[example]]
+name = "image"
+path = "examples/image.rs"
+required-features = ["static_output", "kitty_graphics"]

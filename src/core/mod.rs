@@ -9,7 +9,7 @@ pub mod utils;
 // TODO: Global statics aren't great and this one, in particular, is making it hard to run tests
 // (since most non-unit tests will end up setting this, which then needs to be unset for the next
 // test). Figure out how to get rid of this.
-pub static RUNMODE: parking_lot::Mutex<RunMode> = parking_lot::const_mutex(RunMode::Uninitialized);
+pub static RUNMODE: parking_lot::Mutex<RunMode> = parking_lot::Mutex::new(RunMode::Uninitialized);
 
 use commands::Command;
 

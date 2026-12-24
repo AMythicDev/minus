@@ -246,6 +246,9 @@
 mod cursor;
 #[cfg(feature = "dynamic_output")]
 mod dynamic_pager;
+#[cfg(feature = "kitty_graphics")]
+#[cfg_attr(docsrs, doc(cfg(feature = "kitty_graphics")))]
+pub mod kitty;
 pub mod error;
 pub mod help;
 pub mod hooks;

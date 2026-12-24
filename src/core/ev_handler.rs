@@ -208,6 +208,11 @@ pub fn handle_event(
             p.hooks.remove_callback(hook, id);
         }
         Command::ShowPrompt(show) => p.show_prompt = show,
+        #[cfg(feature = "kitty_graphics")]
+        Command::RegisterImage(image) => {
+            p.images.push(image);
+            command_queue.push_back(Command::Io(IoCommand::RedrawDisplay));
+        }
         Command::SetOutputSink(sink) => {
             #[cfg(not(test))]
             if sink.is_tty()

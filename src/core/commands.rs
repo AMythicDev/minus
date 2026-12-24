@@ -72,6 +72,9 @@ pub enum Command {
     AddInputBinding(InputType, String, input::InputEventBoxed),
     RemoveInputBinding(InputType),
 
+    #[cfg(feature = "kitty_graphics")]
+    RegisterImage(crate::kitty::Image),
+
     Io(IoCommand),
 }
 
@@ -123,6 +126,8 @@ impl Debug for Command {
             Self::RemoveInputBinding(et) => write!(f, "RemoveInputBinding({et:?})"),
             Self::FollowOutput(follow_output) => write!(f, "FollowOutput({follow_output:?})"),
             Self::SetOutputSink(_) => write!(f, "SetOutputSink"),
+            #[cfg(feature = "kitty_graphics")]
+            Self::RegisterImage(img) => write!(f, "RegisterImage({})", img.id),
             Self::Io(c) => write!(f, "Io({c:?})"),
         }
     }

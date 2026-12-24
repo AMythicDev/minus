@@ -128,6 +128,11 @@ pub fn write_prompt(out: &mut impl Write, text: &str, rows: u16) -> Result<(), M
 ///   - If there is one, it will display it at the prompt site
 ///   - If there isn't one, it will display the prompt in place of it
 pub fn draw_full(out: &mut impl Write, ps: &mut PagerState) -> Result<(), MinusError> {
+    #[cfg(feature = "kitty_graphics")]
+    for image in ps.images.iter_mut().filter(|i| !i.sent) {
+        out.write_all(image.transmit.as_bytes())?;
+        image.sent = true;
+    }
     super::term::move_cursor(out, 0, 0, false)?;
     queue!(out, Clear(ClearType::All))?;
 

@@ -222,7 +222,47 @@ pub(crate) fn is_single_row(
 /// Wrap `line` into display rows. The single place where wrapping happens, so the formatter and
 /// [`wrapped_row_start_chars`] can't disagree.
 fn wrap_line(line: &str, cols: usize) -> Vec<Cow<'_, str>> {
-    textwrap::wrap(line, cols.max(1))
+    let cols = cols.max(1);
+    if !line.contains("\x1b_G") {
+        return textwrap::wrap(line, cols);
+    }
+    // textwrap only knows CSI sequences, so it would count a kitty graphics command as text
+    // and could break it. Wrap the line with each command swapped for a zero width mark, then
+    // put the commands back.
+    let (mut masked, mut seqs, mut rest) = (String::new(), Vec::new(), line);
+    while let Some(start) = rest.find("\x1b_G") {
+        masked.push_str(&rest[..start]);
+        let seq = &rest[start..];
+        let end = seq.find("\x1b\\").map_or(seq.len(), |e| e + 2);
+        seqs.push(&seq[..end]);
+        masked.push(APC_MARK);
+        rest = &seq[end..];
+    }
+    masked.push_str(rest);
+    let mut seqs = seqs.into_iter();
+    // shortcut: a U+2060 already in the text of such a line gets mixed up with the marks
+    textwrap::wrap(&masked, cols)
+        .iter()
+        .map(|row| {
+            let mut out = String::with_capacity(row.len());
+            for c in row.chars() {
+                match (c == APC_MARK).then(|| seqs.next()).flatten() {
+                    Some(seq) => out.push_str(seq),
+                    None => out.push(c),
+                }
+            }
+            Cow::Owned(out)
+        })
+        .collect()
+}
+
+/// Stands in for a kitty graphics command while a line is wrapped: a word joiner has no width
+const APC_MARK: char = '\u{2060}';
+
+/// Whether `rest`, which starts with `ESC _`, is a command that takes no width. Returns the
+/// number of bytes it takes.
+pub(crate) fn apc_len(rest: &str) -> Option<usize> {
+    rest.starts_with("\x1b_").then(|| rest.find("\x1b\\").map_or(rest.len(), |e| e + 2))
 }
 
 /// Number of visible characters in `line` that come before display row `row` of its wrapped form.
@@ -254,6 +294,24 @@ pub(crate) fn visible_chars(line: &str) -> impl Iterator<Item = char> + '_ {
     std::iter::from_fn(move || {
         loop {
             let c = chars.next()?;
+            if c == '\x1b' && chars.peek() == Some(&'_') {
+                // kitty graphics command: up to the string terminator
+                let mut prev = c;
+                for c in chars.by_ref() {
+                    if prev == '\x1b' && c == '\\' {
+                        break;
+                    }
+                    prev = c;
+                }
+                continue;
+            }
+            if c == '\u{10EEEE}' {
+                // Image cell: it is followed by the marks for its row and column. It copies
+                // as a space, like it takes one column.
+                chars.next();
+                chars.next();
+                return Some(' ');
+            }
             if c != '\x1b' || chars.peek() != Some(&'[') {
                 return Some(c);
             }

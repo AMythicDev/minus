@@ -190,6 +190,9 @@ pub struct PagerState {
     pub(crate) selection_anchor: Option<Selection>,
     /// Saved state while help screen is active.
     pub(crate) help_state: Option<HelpState>,
+    /// Images that the text refers to with placeholders
+    #[cfg(feature = "kitty_graphics")]
+    pub(crate) images: Vec<crate::kitty::Image>,
     /// The output sink configured for the pager.
     pub output_sink: Arc<Mutex<Box<dyn OutputSink>>>,
 }
@@ -254,6 +257,8 @@ impl PagerState {
             follow_output: false,
             selection_anchor: None,
             help_state: None,
+            #[cfg(feature = "kitty_graphics")]
+            images: Vec::new(),
             output_sink,
         };
 
@@ -1049,6 +1054,11 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
     let mut highlighted = false;
 
     while byte_idx < bytes.len() {
+        if let Some(len) = crate::screen::apc_len(&line[byte_idx..]) {
+            out.push_str(&line[byte_idx..byte_idx + len]);
+            byte_idx += len;
+            continue;
+        }
         if bytes[byte_idx] == b'\x1b' && bytes.get(byte_idx + 1) == Some(&b'[') {
             let esc_start = byte_idx;
             byte_idx += 2;
@@ -1076,6 +1086,13 @@ fn highlight_visible_range(line: Cow<str>, start: usize, end: usize) -> Cow<str>
         out.push(ch);
         visible_idx += 1;
         byte_idx += ch.len_utf8();
+        if ch == '\u{10EEEE}' {
+            // An image cell is one column: keep the marks for its row and column with it
+            for mark in line[byte_idx..].chars().take(2) {
+                out.push(mark);
+                byte_idx += mark.len_utf8();
+            }
+        }
     }
 
     if highlighted {

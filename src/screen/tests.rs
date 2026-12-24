@@ -418,3 +418,18 @@ mod layout {
         }
     }
 }
+
+#[test]
+fn kitty_commands_take_no_width_when_wrapping() {
+    let cmd = "\x1b_Ga=T,i=1;AAAAAAAAAAAAAAAAAAAAAAAA\x1b\\";
+    let line = format!("{cmd}abcd efgh");
+    let rows = super::wrap_line(&line, 4);
+    assert_eq!(rows, vec![format!("{cmd}abcd"), "efgh".to_string()]);
+    assert_eq!(super::visible_chars(&line).collect::<String>(), "abcd efgh");
+}
+
+#[test]
+fn image_cells_count_as_one_column() {
+    let row = "\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{305}\u{30D}x";
+    assert_eq!(super::visible_chars(row).collect::<String>(), "  x");
+}
