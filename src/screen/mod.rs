@@ -262,7 +262,8 @@ const APC_MARK: char = '\u{2060}';
 /// Whether `rest`, which starts with `ESC _`, is a command that takes no width. Returns the
 /// number of bytes it takes.
 pub(crate) fn apc_len(rest: &str) -> Option<usize> {
-    rest.starts_with("\x1b_").then(|| rest.find("\x1b\\").map_or(rest.len(), |e| e + 2))
+    rest.starts_with("\x1b_")
+        .then(|| rest.find("\x1b\\").map_or(rest.len(), |e| e + 2))
 }
 
 /// Number of visible characters in `line` that come before display row `row` of its wrapped form.

@@ -613,7 +613,7 @@ impl Pager {
     /// When set to true, minus ensures that the user's screen always follows the end part of the
     /// output. By default it is turned off.
     ///
-    /// This is similar to [`InputEvent::FollowOutput`](crate::input::InputEvent::FollowOutput) except that
+    /// This is similar to [`InputEvent::FollowOutput`] except that
     /// this is used to control it from the application's side.
     ///
     /// # Errors

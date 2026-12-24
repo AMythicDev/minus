@@ -26,7 +26,10 @@ fn placeholder_shape() {
         assert_eq!(l.matches(PLACEHOLDER).count(), 3);
     }
     // 2nd row, 3rd column carry diacritic 1 and 2
-    let cells: Vec<char> = lines[1].chars().filter(|c| !c.is_ascii() || *c == PLACEHOLDER).collect();
+    let cells: Vec<char> = lines[1]
+        .chars()
+        .filter(|c| !c.is_ascii() || *c == PLACEHOLDER)
+        .collect();
     assert_eq!(cells[7] as u32, DIACRITICS[1]);
     assert_eq!(cells[8] as u32, DIACRITICS[2]);
 }

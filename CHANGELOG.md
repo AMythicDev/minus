@@ -2,7 +2,7 @@
 
 This file documents all changes made to the project and is updated before each release.
 
-## v6.0.0
+## v6.0.0 [2026-12-24]
 * Add the `kitty_graphics` feature and `Pager::push_image`: show PNG images in the text on terminals that support the kitty graphics protocol with Unicode placeholders (kitty, ghostty). Other terminals get alternative text.
 * [#138](https://github.com/arijit79/minus/pull/138) Add the `DataSource` trait and `InMemorySource` / `FileSource`: minus reads the text lazily from a source instead of keeping its own copy,
   so memory no longer grows with the size of the input. `Pager::set_data_source` takes a source; see the `custom-source` and `file-source` examples.
